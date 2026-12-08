@@ -1,6 +1,8 @@
 # 工单AI接口对接说明
 
-新建工单的 `id` 与 `ticket_id` 使用 `ITYYYYMMDDNNNN`，例如 `IT202611110001`。日期按北京时间取建单日期，四位流水在同一数据库内跨处理组递增，每日从0001开始。已有UUID工单继续使用原编号，查询、动作及旧单关联均兼容。调用方应保存接口实际返回的完整字符串。单日达到9999后新建返回409，错误码 `ticket_number_exhausted`。同会话重试仍返回原单。
+2026-11-12 本地增量支持四档紧急度与SLA。建单传 `urgency=MORE_HIGH/HIGH/MEDIUM/LOW`，分别为最紧急、高、中、低，默认中。旧P1/P3参数兼容映射为最紧急／中。通过 `GET /api/test/v1/tickets/{ticket_id}/sla?employee_no=工号` 读取本人SLA。各档时限、计时状态和响应字段见[业务接口调用说明](工单接口调用说明.md)。
+
+新建工单的 `id` 与 `ticket_id` 使用 `ITYYYYMMDDNNNN`，例如 `IT202611110001`。日期按北京时间取建单日期，四位流水在同一数据库内跨处理组递增，每日从0001开始。已有UUID工单继续使用原编号，查询、动作及旧单关联均兼容。调用方应保存接口实际返回的完整字符串。同会话重试仍返回原单。
 
 示例中各类ID的含义如下，调用时使用对应接口实际返回的值。
 
@@ -95,6 +97,7 @@ Content-Type: application/json
 | title | JSON | string | 是 | 去首尾空白后1～200字符 |
 | description | JSON | string | 是 | 员工确认的描述，去首尾空白后1～10000字符 |
 | priority | JSON | string或null | 否 | P1、P3或null，省略保存为空 |
+| urgency | JSON | string或null | 否 | MORE_HIGH、HIGH、MEDIUM、LOW，默认中，与旧priority同时提供时须一致 |
 | location | JSON | string或null | 否 | 去首尾空白后最多200字符，省略、null及空白沿用人员地点 |
 | file_ids | JSON | string[] | 否 | 上传返回的文件ID，默认空数组，最多5项，每项去首尾空白后1～128字符 |
 
@@ -103,7 +106,7 @@ POST /api/test/v1/conversations/11111111-1111-4111-8111-111111111111/ticket?empl
 Content-Type: application/json
 
 {
-  "service_system_id": "test-office",
+  "service_system_id": "it-01",
   "title": "打印机无法连接",
   "description": "重新连接网络后仍无法打印",
   "priority": "P3",
@@ -115,11 +118,11 @@ Content-Type: application/json
 
 | 原表字段 | 当前字段或处理方式 |
 | --- | --- |
-| system | 请求传service_system_id，响应system为系统名称。测试系统ID可用test-office |
+| system | 请求传service_system_id，响应system为系统名称。测试系统ID可用it-01 |
 | department、email | 从人员资料带入 |
 | base_site | 对应location，默认使用人员地点 |
 | engineer_employee_no | 建单后由分派人员指定处理人 |
-| priority | 可选P1或P3，判定和处理规则暂缓 |
+| priority | 旧P1/P3兼容保留，新调用使用urgency四档紧急度 |
 
 首次建单返回201，同会话重试返回200和原工单。以下响应省略了部分字段。
 
@@ -130,7 +133,7 @@ Content-Type: application/json
   "status": "pending_assignment",
   "priority": "P3",
   "system": "测试办公系统",
-  "service_system_id": "test-office",
+  "service_system_id": "it-01",
   "title": "打印机无法连接",
   "description": "重新连接网络后仍无法打印",
   "version": 1,
@@ -139,12 +142,6 @@ Content-Type: application/json
 ```
 
 后续操作使用返回的 `ticket_id`，按string保存并原样传入路径、搜索或旧单关联参数。建单超时后，使用原 `conversation_id` 重试；跨日重试也返回原工单编号。已建单后的文字和附件追加使用“确认或补充”接口。
-
-当日四位流水达到9999时，新建返回409，响应如下。调用方展示错误并保留输入，后续建单继续使用原会话。
-
-```json
-{"detail":{"code":"ticket_number_exhausted","message":"当日工单编号已用完，请联系管理员"}}
-```
 
 附件须属于该员工，且尚未绑定其他工单。重复文件ID返回422。
 
@@ -266,6 +263,7 @@ GET /api/test/v1/tickets/IT202611110001?employee_no=900001
 | title、description | string | 初始标题及描述 |
 | service_system_id、system | string | 运维系统ID及名称 |
 | priority | string或null | P1、P3或null |
+| urgency | string | MORE_HIGH、HIGH、MEDIUM、LOW |
 | status | string | 取值见文末状态表 |
 | engineer_employee_no | string或null | 已关联IAM的当前处理人工号，保留前导零。未分派或无映射时为空 |
 | department、email、location | string或null | 建单时人员资料及Base地快照 |
@@ -389,7 +387,7 @@ Content-Type: application/json
 | --- | --- |
 | 403 | 员工账号停用或缺少提交人权限 |
 | 404 | test_api_disabled表示测试接口关闭，其他情况表示记录不存在或无权访问 |
-| 409 | 按detail.code处理。ticket_number_exhausted表示当日编号已用完，展示提示并保留输入及会话；其他冲突重新查询详情，核对版本、轮次和状态 |
+| 409 | 按detail.code处理，重新查询详情，核对版本、轮次和状态 |
 | 413 | 减少文件数量或大小，检查上传格式 |
 | 422 | 按错误提示修改参数 |
 | 503 | 保留输入，稍后处理 |

@@ -6,7 +6,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "backend.sqlite3"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 SCHEMA = (
     """CREATE TABLE users (
@@ -256,3 +256,23 @@ def initialize_database(path: Path) -> None:
         if version < 8:
             connection.execute("ALTER TABLE tickets ADD COLUMN priority TEXT CHECK (priority IN ('P1', 'P3'))")
             connection.execute("PRAGMA user_version = 8")
+        if version < 9:
+            connection.execute("""ALTER TABLE tickets ADD COLUMN urgency TEXT NOT NULL DEFAULT 'MEDIUM'
+                CHECK (urgency IN ('MORE_HIGH', 'HIGH', 'MEDIUM', 'LOW'))""")
+            connection.execute("UPDATE tickets SET urgency = 'MORE_HIGH' WHERE priority = 'P1'")
+            connection.execute("""CREATE TABLE ticket_sla (
+                ticket_id TEXT PRIMARY KEY REFERENCES tickets(id),
+                response_seconds INTEGER NOT NULL CHECK (response_seconds > 0),
+                resolution_seconds INTEGER NOT NULL CHECK (resolution_seconds > 0),
+                first_response_at INTEGER,
+                resolution_elapsed_seconds INTEGER NOT NULL DEFAULT 0 CHECK (resolution_elapsed_seconds >= 0),
+                resolution_started_at INTEGER
+            )""")
+            connection.execute("PRAGMA user_version = 9")
+        if version < 10:
+            # Five-star satisfaction from the legacy portal; rating stays as the derived good/neutral/bad bucket.
+            for table in ("ticket_evaluations", "evaluation_history"):
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN stars INTEGER CHECK (stars BETWEEN 1 AND 5)")
+                connection.execute(f"""UPDATE {table} SET stars = CASE rating
+                    WHEN 'good' THEN 5 WHEN 'neutral' THEN 3 ELSE 1 END""")
+            connection.execute("PRAGMA user_version = 10")

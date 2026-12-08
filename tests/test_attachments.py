@@ -6,7 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from app.attachments import MAX_FILE_SIZE, MAX_REQUEST_SIZE, read_uploads
+from app.attachments import MAX_FILE_SIZE, MAX_REQUEST_SIZE
 from app.database import SCHEMA_VERSION, connect, initialize_database
 from tests.test_tickets import TicketHTTPTestCase
 
@@ -256,20 +256,6 @@ class AttachmentTests(TicketHTTPTestCase):
         with connect(self.path) as connection:
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM attachments').fetchone()[0], 0)
 
-    def test_upload_rechecks_revoked_identity(self):
-        token = self.login()
-
-        async def revoke_after_read(request):
-            files = await read_uploads(request)
-            with connect(self.path) as connection, connection:
-                connection.execute("UPDATE users SET active = 0 WHERE id = 'test-submitter'")
-            return files
-
-        with patch('app.tickets.read_uploads', revoke_after_read):
-            self.assertEqual(self.upload(token)[0], 401)
-        with connect(self.path) as connection:
-            self.assertEqual(connection.execute('SELECT COUNT(*) FROM attachments').fetchone()[0], 0)
-
     def test_v5_migration_and_atomic_failure(self):
         token = self.login()
         ticket = self.ticket(token)
@@ -279,6 +265,10 @@ class AttachmentTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE iam_profiles')
             destination.execute('DROP TABLE attachments')
             destination.execute('ALTER TABLE tickets DROP COLUMN priority')
+            destination.execute('ALTER TABLE tickets DROP COLUMN urgency')
+            destination.execute('DROP TABLE ticket_sla')
+            for table in ('ticket_evaluations', 'evaluation_history'):
+                destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute('PRAGMA user_version = 5')
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:

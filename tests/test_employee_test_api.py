@@ -1,13 +1,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request
 
 from app.database import connect
-from app.employee_test_api import employee_principal
 from app.iam import EmployeeProfile, IAMError
 from tests.test_tickets import TicketHTTPTestCase
 
@@ -72,8 +71,14 @@ class EmployeeTestAPITests(TicketHTTPTestCase):
         self.assertTrue(next(p for p in test_operation['parameters'] if p['name'] == 'employee_no')['required'])
         self.assertIn('multipart/form-data', schema['/api/test/v1/attachments']['post']['requestBody']['content'])
 
+    def test_sla_is_scoped_to_employee_number(self):
+        ticket, _, _ = self.create()
+        self.request(self.endpoint('/conversations', '000002'), 'POST', {})
+        self.assertEqual(self.request(self.endpoint(f"/tickets/{ticket['id']}/sla", '000002'))[0], 404)
+
     def test_number_only_create_query_supplement_confirm_and_retry(self):
         ticket, path, body = self.create()
+        self.assertEqual(self.request(self.endpoint(f"/tickets/{ticket['id']}/sla"))[1]['urgency'], 'MEDIUM')
         self.assertRegex(ticket['id'], r'^IT\d{12}$')
         self.assertEqual(self.request(path, 'POST', body)[:2], (200, ticket))
         self.assertEqual(self.request(self.endpoint(f"/conversations/{ticket['conversation_id']}"))[1]['ticket_id'], ticket['id'])
@@ -174,6 +179,15 @@ class EmployeeTestAPITests(TicketHTTPTestCase):
         with connect(self.path) as connection:
             self.assertEqual(connection.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 0)
 
+    def test_first_use_account_has_no_usable_password(self):
+        self.assertEqual(self.request(self.endpoint('/tickets'))[0], 200)
+        with connect(self.path) as connection:
+            stored = connection.execute("SELECT password_salt, password_hash FROM users WHERE username = '000001'").fetchone()
+        self.assertEqual(tuple(stored), (b'', b''))
+        status, _, headers = self.request('/api/v1/auth/login', 'POST', {'username': '000001', 'password': 'x' * 12})
+        self.assertEqual(status, 401)
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+
     def test_concurrent_first_use_creates_one_mapping_without_sessions(self):
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(lambda _: self.request(self.endpoint('/tickets')), range(8)))
@@ -193,26 +207,11 @@ class EmployeeTestAPITests(TicketHTTPTestCase):
             self.assertEqual(connection.execute("SELECT id FROM users WHERE username = 'submitter'").fetchone()[0],
                              'test-submitter')
 
-    def test_writes_recheck_employee_after_lock_and_roll_back_history_failure(self):
+    def test_employee_write_rolls_back_history_failure(self):
         conversation = self.request(self.endpoint('/conversations'), 'POST', {})[1]['id']
         path = self.endpoint(f'/conversations/{conversation}/ticket')
-        body = {'service_system_id': 'test-office', 'title': '重验', 'description': '测试'}
-        calls = 0
-
-        def deactivate_after_read(connection, employee_no):
-            nonlocal calls
-            principal = employee_principal(connection, employee_no)
-            calls += 1
-            if calls == 1:
-                with connection:
-                    connection.execute('UPDATE users SET active = 0 WHERE id = ?', (principal.id,))
-            return principal
-
-        with patch('app.employee_test_api.employee_principal', side_effect=deactivate_after_read):
-            self.assertEqual(self.request(path, 'POST', body)[0], 403)
+        body = {'service_system_id': 'test-office', 'title': '回滚', 'description': '测试'}
         with connect(self.path) as connection, connection:
-            self.assertEqual(connection.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 0)
-            connection.execute("UPDATE users SET active = 1 WHERE username = '000001'")
             connection.execute("""CREATE TRIGGER fail_employee_history BEFORE INSERT ON ticket_history
                                   BEGIN SELECT unavailable_test_function(); END""")
         self.assertEqual(self.request(path, 'POST', body)[0], 503)

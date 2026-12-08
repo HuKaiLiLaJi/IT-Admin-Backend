@@ -3,8 +3,6 @@
 import time
 from datetime import datetime, timedelta, timezone
 
-from fastapi import HTTPException
-
 from app.database import connect, database_path, initialize_database
 
 
@@ -21,29 +19,28 @@ def expiration_cutoff(now: int) -> int:
     return int((today - timedelta(days=7)).timestamp())
 
 
-def save_evaluation(connection, ticket, rating, reason, source, actor_id, now):
+def star_rating(stars: int) -> str:
+    """Bucket five-star satisfaction into the good/neutral/bad statistics categories."""
+    return 'good' if stars >= 4 else 'neutral' if stars == 3 else 'bad'
+
+
+def save_evaluation(connection, ticket, stars, reason, source, actor_id, now):
     # Caller owns BEGIN IMMEDIATE. Persist version, current result and audit atomically.
-    changed = connection.execute(
-        """UPDATE tickets SET version = version + 1, updated_at = ?
-           WHERE id = ? AND version = ?""", (now, ticket['id'], ticket['version']),
-    )
-    if changed.rowcount != 1:
-        raise HTTPException(status_code=409, detail={
-            'code': 'version_conflict', 'message': '工单已更新，请重新读取后再操作',
-        })
+    rating = star_rating(stars)
+    connection.execute("UPDATE tickets SET version = version + 1, updated_at = ? WHERE id = ?", (now, ticket['id']))
     connection.execute(
         """INSERT INTO ticket_evaluations
-           (ticket_id, rating, reason, source, actor_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(ticket_id) DO UPDATE SET rating = excluded.rating, reason = excluded.reason,
+           (ticket_id, rating, stars, reason, source, actor_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(ticket_id) DO UPDATE SET rating = excluded.rating, stars = excluded.stars, reason = excluded.reason,
                source = excluded.source, actor_id = excluded.actor_id, updated_at = excluded.updated_at""",
-        (ticket['id'], rating, reason, source, actor_id, now, now),
+        (ticket['id'], rating, stars, reason, source, actor_id, now, now),
     )
     connection.execute(
         """INSERT INTO evaluation_history
-           (ticket_id, rating, reason, source, actor_id, ticket_version, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (ticket['id'], rating, reason, source, actor_id, ticket['version'] + 1, now),
+           (ticket_id, rating, stars, reason, source, actor_id, ticket_version, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (ticket['id'], rating, stars, reason, source, actor_id, ticket['version'] + 1, now),
     )
 
 
@@ -61,7 +58,7 @@ def expire_evaluations(path) -> int:
                        ORDER BY t.closed_at, t.id LIMIT 100""", (expiration_cutoff(now),),
                 ).fetchall()
                 for ticket in tickets:
-                    save_evaluation(connection, ticket, 'good', None, 'automatic', None, now)
+                    save_evaluation(connection, ticket, 5, None, 'automatic', None, now)
             total += len(tickets)
             if not tickets:
                 return total

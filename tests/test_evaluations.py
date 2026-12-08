@@ -41,17 +41,17 @@ class EvaluationTests(TicketHTTPTestCase):
         self.assertEqual(status, 200, body)
         return body
 
-    def evaluate(self, ticket, rating='good', token=None, **fields):
+    def evaluate(self, ticket, stars=5, token=None, **fields):
         return self.request(f"/api/v1/tickets/{ticket['id']}/evaluation", 'PUT',
-                            {'expected_version': ticket['version'], 'rating': rating, **fields},
+                            {'expected_version': ticket['version'], 'stars': stars, **fields},
                             token or self.submitter)
 
     def test_create_modify_reason_history_and_restart(self):
         ticket = self.closed_ticket()
         closed_at = ticket['closed_at']
-        status, first, _ = self.evaluate(ticket, 'neutral', reason=' 处理较慢 ')
+        status, first, _ = self.evaluate(ticket, 3, reason=' 处理较慢 ')
         self.assertEqual(status, 200, first)
-        status, second, _ = self.evaluate(first, 'bad', reason='仍不满意')
+        status, second, _ = self.evaluate(first, 1, reason='仍不满意')
         self.assertEqual(status, 200, second)
         self.assertEqual(self.evaluate(first)[0], 409)
         status, last, _ = self.evaluate(second)
@@ -65,6 +65,8 @@ class EvaluationTests(TicketHTTPTestCase):
         self.assertIsNone(detail['evaluation']['reason'])
         self.assertEqual(detail['evaluation']['source'], 'active')
         self.assertEqual([e['rating'] for e in detail['evaluation_history']], ['neutral', 'bad', 'good'])
+        self.assertEqual([e['stars'] for e in detail['evaluation_history']], [3, 1, 5])
+        self.assertEqual(detail['evaluation']['stars'], 5)
         self.assertEqual(detail['evaluation_history'][0]['reason'], '处理较慢')
         self.assertEqual(detail['evaluation_history'][-1]['actor_id'], 'test-submitter')
         self.assertEqual(self.detail(last, self.handler)['evaluation'], detail['evaluation'])
@@ -74,19 +76,41 @@ class EvaluationTests(TicketHTTPTestCase):
         self.assertEqual(self.evaluate(pending)[0], 409)
         ticket = self.closed_ticket()
         path = f"/api/v1/tickets/{ticket['id']}/evaluation"
-        self.assertEqual(self.request(path, 'PUT', {'expected_version': ticket['version'], 'rating': 'good'})[0], 401)
+        self.assertEqual(self.request(path, 'PUT', {'expected_version': ticket['version'], 'stars': 5})[0], 401)
         self.assertEqual(self.evaluate(ticket, token=self.handler)[0], 403)
         self.assertEqual(self.evaluate(ticket, token=self.login('submitter_other'))[0], 404)
-        for rating in ('neutral', 'bad'):
+        for stars in (1, 2, 3):
             for reason in (None, '', ' \n '):
-                self.assertEqual(self.evaluate(ticket, rating, reason=reason)[0], 422)
-        for fields in ({'rating': 'unknown'}, {'reason': 'x' * 10001}, {'reason': 123},
+                self.assertEqual(self.evaluate(ticket, stars, reason=reason)[0], 422)
+        for fields in ({'stars': 0}, {'stars': 6}, {'stars': '5'}, {'stars': True}, {'rating': 'good'},
+                       {'reason': 'x' * 10001}, {'reason': 123},
                        {'expected_version': True}, {'source': 'automatic'}, {'actor_id': 'test-handler'}):
-            body = {'expected_version': ticket['version'], 'rating': 'good', **fields}
+            body = {'expected_version': ticket['version'], 'stars': 5, **fields}
             self.assertEqual(self.request(path, 'PUT', body, self.submitter)[0], 422)
         with connect(self.path) as connection, connection:
             connection.execute("DELETE FROM user_roles WHERE user_id = 'test-submitter' AND role = 'submitter'")
         self.assertEqual(self.evaluate(ticket)[0], 404)
+
+    def test_four_stars_need_no_message_and_v9_backfill(self):
+        ticket = self.closed_ticket()
+        status, updated, _ = self.evaluate(ticket, 4)
+        self.assertEqual(status, 200, updated)
+        evaluation = self.detail(updated)['evaluation']
+        self.assertEqual((evaluation['stars'], evaluation['rating'], evaluation['reason']), (4, 'good', None))
+        legacy = Path(self.directory.name) / 'v9.sqlite3'
+        with connect(self.path) as source, connect(legacy) as destination, destination:
+            source.backup(destination)
+            for table in ('ticket_evaluations', 'evaluation_history'):
+                destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
+            destination.execute("UPDATE ticket_evaluations SET rating = 'neutral', reason = '一般'")
+            destination.execute("INSERT INTO evaluation_history (ticket_id, rating, reason, source, actor_id, ticket_version, created_at)"
+                                " SELECT ticket_id, 'bad', '差', source, actor_id, 99, 1 FROM ticket_evaluations")
+            destination.execute('PRAGMA user_version = 9')
+        initialize_database(legacy)
+        with connect(legacy) as connection:
+            self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(connection.execute('SELECT stars FROM ticket_evaluations').fetchone()[0], 3)
+            self.assertEqual([row[0] for row in connection.execute('SELECT stars FROM evaluation_history ORDER BY id')], [5, 1])
 
     def test_calendar_deadline_and_exact_lock_boundary(self):
         for date in ('2026-11-06T00:00:00', '2026-11-06T23:59:59', '2028-02-26T12:00:00', '2026-12-28T09:00:00'):
@@ -97,7 +121,7 @@ class EvaluationTests(TicketHTTPTestCase):
         ticket = self.closed_ticket()
         deadline = evaluation_deadline(ticket['closed_at'])
         with patch('app.tickets.time', SimpleNamespace(time=lambda: deadline - 1)):
-            status, updated, _ = self.evaluate(ticket, 'bad', reason='待改进')
+            status, updated, _ = self.evaluate(ticket, 2, reason='待改进')
             self.assertEqual(status, 200)
             self.assertFalse(self.detail(updated)['evaluation_locked'])
         with patch('app.tickets.time', SimpleNamespace(time=lambda: deadline)):
@@ -138,7 +162,7 @@ class EvaluationTests(TicketHTTPTestCase):
                 barrier.wait(timeout=10)
                 if automatic and index:
                     return expire_evaluations(self.path)
-                return self.evaluate(ticket, 'bad', reason='并发评价')[0]
+                return self.evaluate(ticket, 1, reason='并发评价')[0]
 
             # Manual request samples just before deadline while expiration samples at it.
             with patch('app.tickets.time', SimpleNamespace(time=lambda: deadline - 1)), \
@@ -188,7 +212,7 @@ class EvaluationTests(TicketHTTPTestCase):
         self.assertIsNone(self.request(path, token=manager)[1]['participation_rate'])
         self.assertEqual(self.request(path + '?group_id=test-admin', token=manager)[0], 403)
         active = self.closed_ticket()
-        self.assertEqual(self.evaluate(active, 'neutral', reason='一般')[0], 200)
+        self.assertEqual(self.evaluate(active, 3, reason='一般')[0], 200)
         automatic = self.closed_ticket()
         waiting = self.closed_ticket()
         hidden = self.closed_ticket()
@@ -205,6 +229,7 @@ class EvaluationTests(TicketHTTPTestCase):
         self.assertEqual(stats['unevaluated_total'], 1)
         self.assertEqual(stats['overdue_unevaluated'], 0)
         self.assertEqual(stats['participation_rate'], 1 / 3)
+        self.assertEqual(stats['average_stars'], 3)
         with connect(self.path) as connection, connection:
             connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
         self.assertEqual(self.request(path, token=manager)[1]['closed_total'], 0)
@@ -223,6 +248,8 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE ticket_evaluations')
             destination.execute('DROP INDEX tickets_closed')
             destination.execute('ALTER TABLE tickets DROP COLUMN priority')
+            destination.execute('ALTER TABLE tickets DROP COLUMN urgency')
+            destination.execute('DROP TABLE ticket_sla')
             destination.execute('PRAGMA user_version = 4')
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:

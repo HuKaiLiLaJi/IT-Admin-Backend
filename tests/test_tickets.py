@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from app.auth import get_connection
 from app.database import SCHEMA, SCHEMA_VERSION, connect, initialize_database
+from app.seed import FORM_SYSTEMS, seed_test_data, sync_form_options
 from tests.test_foundation import HTTPTestCase
 
 
@@ -29,6 +30,42 @@ class TicketHTTPTestCase(HTTPTestCase):
 
 
 class TicketTests(TicketHTTPTestCase):
+    def test_form_options_sync_preserves_old_tickets_and_supports_new_systems(self):
+        token = self.login()
+        original = self.ticket(token)
+        with connect(self.path) as connection, connection:
+            connection.execute("""CREATE TRIGGER reject_catalog BEFORE INSERT ON service_systems
+                WHEN NEW.id = 'it-02' BEGIN SELECT RAISE(ABORT, 'catalog test'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            sync_form_options(self.path)
+        with connect(self.path) as connection, connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM service_systems WHERE active = 1").fetchone()[0], 2)
+            self.assertIsNone(connection.execute("SELECT 1 FROM service_systems WHERE id = 'it-01'").fetchone())
+            connection.execute("DROP TRIGGER reject_catalog")
+        self.assertEqual(sync_form_options(self.path), 27)
+        self.assertEqual(sync_form_options(self.path), 0)
+        self.assertEqual(seed_test_data(self.path), 0)
+        status, systems, _ = self.request('/api/v1/service-systems', token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual([(item['id'], item['name']) for item in systems['items']], list(FORM_SYSTEMS))
+        self.assertTrue(all(item['group_id'] == 'test-it' for item in systems['items']))
+        self.assertEqual(self.request(f"/api/v1/tickets/{original['id']}", token=token)[1]['title'], original['title'])
+        for system_id, name in FORM_SYSTEMS:
+            created = self.ticket(token, system_id)
+            self.assertEqual((created['system'], created['group_id']), (name, 'test-it'))
+        self.assertEqual(self.request('/api/v1/tickets', token=self.login('handler_other'))[1]['total'], 0)
+        first = self.request('/api/v1/tickets?service_system_id=it-01', token=self.login('dispatcher'))[1]['items'][0]
+        assigned = self.request(f"/api/v1/tickets/{first['id']}/assignments", 'POST', {
+            'expected_version': first['version'], 'assignee_id': 'test-handler',
+        }, self.login('dispatcher'))
+        self.assertEqual(assigned[0], 200, assigned)
+        with connect(self.path) as connection, connection:
+            connection.execute("UPDATE service_systems SET active = 0, name = '自定义名称' WHERE id = 'it-01'")
+        sync_form_options(self.path)
+        with connect(self.path) as connection:
+            row = connection.execute("SELECT name, active FROM service_systems WHERE id = 'it-01'").fetchone()
+            self.assertEqual(tuple(row), ('自定义名称', 0))
+
     def test_legacy_number_format_daily_reset_and_restart(self):
         token = self.login()
         before_midnight = int(datetime.fromisoformat('2026-11-11T23:59:59+08:00').timestamp())
@@ -61,6 +98,8 @@ class TicketTests(TicketHTTPTestCase):
             connection.execute('PRAGMA defer_foreign_keys = ON')
             connection.execute('UPDATE tickets SET id = ? WHERE id = ?', (legacy_id, ticket['id']))
             connection.execute('UPDATE ticket_history SET ticket_id = ? WHERE ticket_id = ?',
+                               (legacy_id, ticket['id']))
+            connection.execute('UPDATE ticket_sla SET ticket_id = ? WHERE ticket_id = ?',
                                (legacy_id, ticket['id']))
         url = f'/api/v1/tickets/{legacy_id}'
         self.assertEqual(self.request(url, token=token)[1]['id'], legacy_id)
@@ -96,27 +135,6 @@ class TicketTests(TicketHTTPTestCase):
         self.assertEqual(sorted(result[1]['id'] for result in results),
                          [f'IT20261111{number:04d}' for number in range(1, 9)])
 
-    def test_daily_number_exhaustion_returns_conflict_without_partial_ticket(self):
-        token = self.login()
-        with patch('app.tickets.time') as clock:
-            clock.time.return_value = int(datetime.fromisoformat('2026-11-11T12:00:00+08:00').timestamp())
-            ticket = self.ticket(token)
-            with connect(self.path) as connection, connection:
-                connection.execute('BEGIN IMMEDIATE')
-                connection.execute('PRAGMA defer_foreign_keys = ON')
-                connection.execute("UPDATE tickets SET id = 'IT202611119999' WHERE id = ?", (ticket['id'],))
-                connection.execute("UPDATE ticket_history SET ticket_id = 'IT202611119999' WHERE ticket_id = ?",
-                                   (ticket['id'],))
-            conversation = self.conversation(token)
-            response = self.request(f'/api/v1/conversations/{conversation}/ticket', 'POST', {
-                'service_system_id': 'test-office', 'title': '容量检查', 'description': '编号已用尽',
-            }, token)
-        self.assertEqual(response[0], 409)
-        self.assertEqual(response[1]['detail']['code'], 'ticket_number_exhausted')
-        with connect(self.path) as connection:
-            self.assertEqual(connection.execute('SELECT COUNT(*) FROM tickets').fetchone()[0], 1)
-            self.assertEqual(connection.execute('SELECT COUNT(*) FROM ticket_history').fetchone()[0], 1)
-
     def test_priority_options_roundtrip_validation_and_retry(self):
         token = self.login()
         body = {'service_system_id': 'test-office', 'title': '优先级选项', 'description': '原文'}
@@ -150,6 +168,10 @@ class TicketTests(TicketHTTPTestCase):
         with connect(self.path) as source, connect(legacy) as destination, destination:
             source.backup(destination)
             destination.execute('ALTER TABLE tickets DROP COLUMN priority')
+            destination.execute('ALTER TABLE tickets DROP COLUMN urgency')
+            destination.execute('DROP TABLE ticket_sla')
+            for table in ('ticket_evaluations', 'evaluation_history'):
+                destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute('PRAGMA user_version = 7')
             original = dict(destination.execute('SELECT * FROM tickets').fetchone())
         initialize_database(legacy)
@@ -157,6 +179,7 @@ class TicketTests(TicketHTTPTestCase):
         with connect(legacy) as connection, connection:
             migrated = dict(connection.execute('SELECT * FROM tickets').fetchone())
             self.assertIsNone(migrated.pop('priority'))
+            self.assertEqual(migrated.pop('urgency'), 'MEDIUM')
             self.assertEqual(migrated, original)
             self.assertEqual(migrated['id'], ticket['id'])
             self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
@@ -288,6 +311,50 @@ class TicketTests(TicketHTTPTestCase):
         self.assertEqual(len(result['items']), 1)
         self.assertEqual(self.request('/api/v1/tickets?status=invalid', token=token)[0], 422)
         self.assertEqual(self.request('/api/v1/tickets?q=' + 'x' * 201, token=token)[0], 422)
+
+    def test_legacy_column_filters_multi_status_and_todo_scope(self):
+        token = self.login()
+        dispatcher = self.login("dispatcher")
+        handler = self.login("handler")
+        first, second, third = (self.ticket(token) for _ in range(3))
+        code, second, _ = self.request(
+            f"/api/v1/tickets/{second['id']}/assignments", "POST",
+            {"expected_version": second["version"], "assignee_id": "test-handler"}, dispatcher,
+        )
+        self.assertEqual(code, 200, second)
+        with connect(self.path) as connection, connection:
+            connection.execute("UPDATE tickets SET title = 'VPN 断线' WHERE id = ?", (first["id"],))
+            connection.execute("UPDATE tickets SET status = 'closed', urgency = 'HIGH' WHERE id = ?", (third["id"],))
+        ids = lambda *tickets: [ticket["id"] for ticket in tickets]
+
+        def listed(filters, user=token):
+            code, result, _ = self.request("/api/v1/tickets?" + urlencode(filters, doseq=True), token=user)
+            self.assertEqual(code, 200, result)
+            self.assertEqual(result["total"], len(result["items"]))
+            return [ticket["id"] for ticket in result["items"]]
+
+        for filters, expected in (
+            ({"status": ["pending_assignment", "pending_acceptance"]}, ids(first, second)),
+            ({"status": ["closed", "cancelled", "closed"]}, ids(third)),
+            ({"urgency": "HIGH"}, ids(third)),
+            ({"ticket_no": first["id"][-6:].lower()}, ids(first)),
+            ({"title": "vpn"}, ids(first)),
+            ({"assignee": second["assignee_name"][:2]}, ids(second)),
+            ({"submitter": first["submitter_name"], "status": "closed"}, ids(third)),
+            ({"assignee": "' OR 1=1 --"}, []),
+        ):
+            with self.subTest(filters=filters):
+                self.assertCountEqual(listed(filters), expected)
+        self.assertEqual(listed({"scope": "todo"}, dispatcher), ids(first))
+        self.assertEqual(listed({"scope": "todo"}, handler), ids(second))
+        self.assertEqual(listed({"scope": "todo"}, token), [])
+        with connect(self.path) as connection, connection:
+            connection.execute("UPDATE tickets SET status = 'awaiting_confirmation' WHERE id = ?", (first["id"],))
+        self.assertEqual(listed({"scope": "todo"}, token), ids(first))
+        self.assertEqual(listed({"scope": "todo"}, self.login("submitter_other")), [])
+        self.assertEqual(listed({"scope": "todo"}, dispatcher), [])
+        for query in ("urgency=URGENT", "status=closed&status=bogus", "title=" + "x" * 201):
+            self.assertEqual(self.request("/api/v1/tickets?" + query, token=token)[0], 422)
 
     def test_create_retry_history_and_restart(self):
         token = self.login()

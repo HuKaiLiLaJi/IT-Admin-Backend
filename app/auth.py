@@ -1,5 +1,4 @@
 import hashlib
-import secrets
 import sqlite3
 import time
 from dataclasses import dataclass

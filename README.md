@@ -65,9 +65,23 @@ $env:IT_ADMIN_IAM_PASSWORDLESS = '1'
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m app.seed
+.\.venv\Scripts\python.exe -m app.seed --sync-form-options
 ```
 
-Git 仓库不包含本地虚拟环境、数据库、日志或 `.env` 配置。已有数据库无需重新复制到仓库。
+Git 仓库不包含本地虚拟环境、数据库、日志或 `.env` 配置。
+
+页面为 Vue 3 + TDesign 单页应用，源码在 `frontend/`，构建产物已提交到 `app/static/`，仅运行服务不需要 Node.js。修改页面后重新构建：
+
+```powershell
+cd frontend
+npm install
+npm run build
+```
+已有数据库无需重新复制到仓库。
+
+紧急度有最紧急、高、中、低四档，默认中。SLA按24×7累计，接单响应／解决期限分别为15分钟／4小时、1小时／8小时、8小时／24小时、24小时／72小时。修改 `app/sla-policy.json` 并重启服务后，新单采用新时限，已有单使用建单时保存的时限。提交处理结果暂停解决计时，员工确认未解决后继续累计。详情页可刷新查看SLA，接口契约见 [调用说明](docs/工单接口调用说明.md)。
+
+表单 Base 地已采用老系统观察到的13项地点。初始化后，运行 `.\.venv\Scripts\python.exe -m app.seed --sync-form-options` 可将27个运维系统导入当前测试库，全部归入测试 IT 组，并停用原来的两个测试分类。既有工单保留分类引用。指定独立测试库时追加 `--database 数据库路径`。重复同步保留已有系统配置。
 
 在资源管理器中双击根目录的 `启动服务.cmd`，服务就绪后会自动打开服务台。保留启动窗口，按 Ctrl+C 停止服务。重复启动遇到端口占用会显示提示。入口使用项目现有虚拟环境，数据库沿用 `IT_ADMIN_DATABASE` 或默认库，窗口会显示实际路径。
 
@@ -76,6 +90,7 @@ Git 仓库不包含本地虚拟环境、数据库、日志或 `.env` 配置。�
 ```powershell
 Set-Location D:\IT-Admin-Backend
 .\.venv\Scripts\python.exe -m app.seed
+.\.venv\Scripts\python.exe -m app.seed --sync-form-options
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 

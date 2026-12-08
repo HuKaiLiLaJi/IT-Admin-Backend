@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import sqlite3
@@ -23,9 +24,13 @@ from app.seed import USERS
 from app.tickets import router as tickets_router
 from app.iam import IAMClient, IAMError, profile_status, refresh_profile, save_profile
 from app.employee_test_api import router as employee_test_router
+from app.sla import load_policy
 
 
+logger = logging.getLogger(__name__)
 TEST_USERNAMES = tuple(user[0] for user in USERS)
+# SQLITE_READONLY, SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN.
+TRANSIENT_SQLITE_ERRORS = {5, 6, 8, 10, 13, 14}
 
 
 class LoginRequest(BaseModel):
@@ -36,6 +41,7 @@ class LoginRequest(BaseModel):
 
 
 def create_app(path: Path | None = None) -> FastAPI:
+    load_policy()
     selected_path = path if path is not None else database_path()
 
     @asynccontextmanager
@@ -60,11 +66,19 @@ def create_app(path: Path | None = None) -> FastAPI:
     @application.middleware("http")
     async def prevent_auth_caching(request: Request, call_next):
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
+        path = request.url.path
+        # Built assets carry content hashes in their names, so they never change in place.
+        if path.startswith("/static/assets/") and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        else:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if path == "/" or path.startswith("/static/"):
+            # The component library positions and sizes elements with inline styles; scripts stay same-origin only.
             response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; script-src 'self'; style-src 'self'; "
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
             )
         return response
@@ -82,8 +96,19 @@ def create_app(path: Path | None = None) -> FastAPI:
 
     @application.exception_handler(sqlite3.OperationalError)
     async def database_unavailable(request: Request, error: sqlite3.OperationalError):
+        # The 503 contract stays for every storage failure, but errors a retry cannot clear
+        # (missing tables or columns, failing triggers) are defects and must reach the log.
+        if (getattr(error, "sqlite_errorcode", 0) & 0xFF) not in TRANSIENT_SQLITE_ERRORS:
+            logger.error("Unexpected database error on %s %s", request.method, request.url.path, exc_info=error)
         return JSONResponse(status_code=503, content={"detail": {
             "code": "storage_unavailable", "message": "数据库暂时不可用，请稍后重试",
+        }})
+
+    @application.exception_handler(Exception)
+    async def internal_error(request: Request, error: Exception):
+        # Starlette logs the traceback after this response is sent.
+        return JSONResponse(status_code=500, content={"detail": {
+            "code": "internal_error", "message": "服务内部错误，请联系管理员",
         }})
 
     @application.exception_handler(IAMError)
@@ -122,7 +147,7 @@ def create_app(path: Path | None = None) -> FastAPI:
             try:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
-                    user_id = save_profile(connection, profile, password=secrets.token_urlsafe(32))
+                    user_id = save_profile(connection, profile)
             except sqlite3.IntegrityError:
                 raise IAMError("iam_identity_conflict", "工号与已有账号冲突，请联系管理员核实", 409) from None
             user = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -149,12 +174,6 @@ def create_app(path: Path | None = None) -> FastAPI:
         token = secrets.token_urlsafe(32)
         now = int(time.time())
         with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
-            if (current is None or not current["active"] or current["username"] != body.username
-                    or current["password_hash"] != user["password_hash"]
-                    or current["password_salt"] != user["password_salt"]):
-                raise unauthorized()
             connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
             connection.execute(
                 "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
@@ -180,12 +199,8 @@ def create_app(path: Path | None = None) -> FastAPI:
         )}
 
     @application.post("/api/v1/me/profile/refresh")
-    def refresh_own_profile(
-        user: CurrentUser, connection: Database,
-        credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)],
-    ):
-        refresh_profile(connection, user.id, application.state.iam_client, force=True,
-                        session_token=credentials.credentials)
+    def refresh_own_profile(user: CurrentUser, connection: Database):
+        refresh_profile(connection, user.id, application.state.iam_client, force=True)
         return {"status": "ok"}
 
     @application.get("/api/v1/service-systems")

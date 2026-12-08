@@ -51,17 +51,14 @@ async def read_uploads(request: Request) -> list[tuple[str, str, bytes]]:
         uploads = []
         for _, file in entries:
             name = re.sub(r"[\x00-\x1f\x7f]", "", (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]).strip()
-            if not name or name in (".", "..") or len(name) > 255:
+            if not name or len(name) > 255:
                 raise attachment_error("文件名须为1～255字符")
             content = await file.read(MAX_FILE_SIZE + 1)
             if len(content) > MAX_FILE_SIZE:
                 raise attachment_error("单文件最多10 MiB", 413)
             if not content:
                 raise attachment_error("文件内容不能为空")
-            content_type = file.content_type or "application/octet-stream"
-            if len(content_type) > 255 or not re.fullmatch(r"[\w!#$&^.+-]+/[\w!#$&^.+-]+", content_type, re.ASCII):
-                content_type = "application/octet-stream"
-            uploads.append((name, content_type, content))
+            uploads.append((name, file.content_type or "application/octet-stream", content))
         return uploads
     finally:
         await form.close()

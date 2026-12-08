@@ -25,7 +25,7 @@ class LauncherTests(unittest.TestCase):
                 opener = build_opener(ProxyHandler({}))
                 with opener.open(url, timeout=5) as response:
                     self.assertEqual(response.status, 200)
-                    self.assertIn('IT／行政服务台', response.read().decode('utf-8'))
+                    self.assertIn('IT服务平台', response.read().decode('utf-8'))
                 return True
             except Exception as error:
                 browser_errors.append(error)

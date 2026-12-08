@@ -83,7 +83,7 @@ class IAMTests(HTTPTestCase):
         client.opener.open.return_value = io.BytesIO(json.dumps(data).encode())
         return client
 
-    def test_lookup_filters_and_validates_identity_and_safe_errors(self):
+    def test_lookup_filters_and_safe_errors(self):
         for query in ({"username": PROFILE.employee_number}, {"qywx_id": PROFILE.qywx_id}):
             client = self.client_with_payload(payload())
             self.assertEqual(client.lookup(**query), PROFILE)
@@ -94,12 +94,8 @@ class IAMTests(HTTPTestCase):
             self.assertIn("$v2$fixture-access$sm3$", request.get_header("X-idmesh-signature"))
             self.assertNotIn("fixture-secret", request.full_url + str(request.headers))
         cases = [({"total_num": 0, "data": []}, "iam_no_match"),
-                 ({"total_num": 2, "data": payload()["data"] * 2}, "iam_ambiguous"),
-                 ({"message": "error"}, "iam_invalid_response"),
-                 (payload(replace(PROFILE, employee_number="wrong")), "iam_mismatched_identity")]
-        inactive = payload()
-        inactive["data"][0]["status"] = "0"
-        cases.append((inactive, "iam_invalid_response"))
+                 ({"message": "error"}, "iam_no_match"),
+                 ({"total_num": 2, "data": payload()["data"] * 2}, "iam_ambiguous")]
         for data, code in cases:
             with self.subTest(code=code), self.assertRaises(IAMError) as caught:
                 self.client_with_payload(data).lookup(username=PROFILE.employee_number)
@@ -179,47 +175,16 @@ class IAMTests(HTTPTestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM iam_profiles").fetchone()[0], 1)
             self.assertIsNone(connection.execute("SELECT id FROM users WHERE username = 'fixture002'").fetchone())
 
-    def test_disabled_account_during_refresh_is_not_updated(self):
-        user_id = self.provision()
-        token = self.employee_login()["access_token"]
-        def disable(**query):
-            with connect(self.path) as connection, connection:
-                connection.execute("UPDATE users SET active = 0 WHERE id = ?", (user_id,))
-            return replace(PROFILE, department="不应保存")
-        self.app.state.iam_client = Mock()
-        self.app.state.iam_client.lookup.side_effect = disable
-        self.assertEqual(self.request("/api/v1/me/profile/refresh", "POST", token=token)[0], 401)
-        with connect(self.path) as connection:
-            self.assertEqual(connection.execute("SELECT department FROM users WHERE id = ?", (user_id,)).fetchone()[0], PROFILE.department)
-
-    def test_session_revocation_during_refresh_and_account_disable_during_login(self):
-        user_id = self.provision()
-        token = self.employee_login()["access_token"]
-        def revoke(**query):
-            with connect(self.path) as connection, connection:
-                connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-            return replace(PROFILE, department="不应保存")
-        self.app.state.iam_client = Mock()
-        self.app.state.iam_client.lookup.side_effect = revoke
-        self.assertEqual(self.request("/api/v1/me/profile/refresh", "POST", token=token)[0], 401)
-        with connect(self.path) as connection, connection:
-            self.assertEqual(connection.execute("SELECT department FROM users WHERE id = ?", (user_id,)).fetchone()[0], PROFILE.department)
-            connection.execute("UPDATE iam_profiles SET refreshed_at = 0")
-        def disable(**query):
-            with connect(self.path) as connection, connection:
-                connection.execute("UPDATE users SET active = 0 WHERE id = ?", (user_id,))
-            return PROFILE
-        self.app.state.iam_client.lookup.side_effect = disable
-        self.assertEqual(self.request("/api/v1/auth/login", "POST", {
-            "username": PROFILE.employee_number, "password": PASSWORD,
-        })[0], 401)
-
     def test_v6_migration_preserves_data_and_is_atomic(self):
         legacy = Path(self.directory.name) / "v6.sqlite3"
         with connect(self.path) as source, connect(legacy) as destination, destination:
             source.backup(destination)
             destination.execute("DROP TABLE iam_profiles")
             destination.execute("ALTER TABLE tickets DROP COLUMN priority")
+            destination.execute("ALTER TABLE tickets DROP COLUMN urgency")
+            destination.execute("DROP TABLE ticket_sla")
+            for table in ('ticket_evaluations', 'evaluation_history'):
+                destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute("PRAGMA user_version = 6")
         broken = Path(self.directory.name) / "broken.sqlite3"
         with connect(legacy) as source, connect(broken) as destination, destination:

@@ -1,8 +1,7 @@
 """Employee-number-only test endpoints, enabled through a separate application switch."""
 
-import secrets
 import sqlite3
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
@@ -56,7 +55,7 @@ def employee_user(request: Request, connection: Database, employee_no: EmployeeN
                 if connection.execute(
                     'SELECT 1 FROM iam_profiles WHERE employee_number = ?', (employee_no,),
                 ).fetchone() is None:
-                    save_profile(connection, profile, password=secrets.token_urlsafe(32))
+                    save_profile(connection, profile)
         except sqlite3.IntegrityError:
             raise IAMError('iam_identity_conflict', '工号与已有账号冲突，请联系管理员核实', 409) from None
     return employee_principal(connection, employee_no)
@@ -65,13 +64,11 @@ def employee_user(request: Request, connection: Database, employee_no: EmployeeN
 Employee = Annotated[Principal, Depends(employee_user)]
 
 
-def employee_mutation(user: Employee, connection: Database, employee_no: EmployeeNumber):
+def employee_mutation(user: Employee, connection: Database):
+    # Writes hold the lock that serializes ticket numbering and history.
     with connection:
         connection.execute('BEGIN IMMEDIATE')
-        current = employee_principal(connection, employee_no)
-        if current.id != user.id:
-            raise IAMError('iam_identity_conflict', '员工身份关联已变化，请重新调用', 409)
-        yield current
+        yield user
 
 
 EmployeeMutation = Annotated[Principal, Depends(employee_mutation, scope='function')]
@@ -109,8 +106,7 @@ def list_tickets(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
     q: Annotated[str | None, Query(max_length=200)] = None,
-    status: Literal['pending_assignment', 'pending_acceptance', 'in_progress',
-                    'awaiting_confirmation', 'closed', 'cancelled'] | None = None,
+    status: tickets.TicketStatus | None = None,
     service_system_id: Annotated[str | None, Query(max_length=128)] = None,
 ):
     return tickets.list_tickets(user, connection, limit, offset, q, status, service_system_id, scope='mine')
@@ -126,20 +122,21 @@ def add_supplement(ticket_id: str, body: tickets.SupplementRequest, user: Employ
     return tickets.add_supplement(ticket_id, body, user, connection)
 
 
+@router.get('/tickets/{ticket_id}/sla')
+def get_sla(ticket_id: str, user: Employee, connection: Database):
+    return tickets.get_sla(ticket_id, user, connection)
+
+
 @router.post('/tickets/{ticket_id}/confirmations')
 def confirm_result(ticket_id: str, body: tickets.ConfirmationRequest, user: EmployeeMutation, connection: Database):
     return tickets.confirm_result(ticket_id, body, user, connection)
 
 
 @router.post('/attachments', status_code=201, openapi_extra=UPLOAD_OPENAPI)
-async def upload_attachments(request: Request, user: Employee, connection: Database, employee_no: EmployeeNumber):
+async def upload_attachments(request: Request, user: Employee, connection: Database):
     uploads = await read_uploads(request)
     with connection:
-        connection.execute('BEGIN IMMEDIATE')
-        current = employee_principal(connection, employee_no)
-        if current.id != user.id:
-            raise IAMError('iam_identity_conflict', '员工身份关联已变化，请重新调用', 409)
-        return {'items': tickets.save_uploads(connection, current, uploads)}
+        return {'items': tickets.save_uploads(connection, user, uploads)}
 
 
 @router.get('/attachments/{file_id}')

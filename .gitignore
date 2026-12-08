@@ -13,3 +13,9 @@ data/
 *.pem
 *.key
 IAM系统授权信息工单系统.md
+
+# Frontend build tooling (built output is committed under app/static)
+frontend/node_modules/
+
+# Legacy-system screenshots and style captures contain personal data and third-party CSS; keep them local
+网页截图/

@@ -1,5 +1,7 @@
 """Local-test conversations, ticket intake and resource-scoped queries."""
 
+import csv
+import io
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,13 +20,19 @@ from app.auth import (
 )
 from app.evaluations import evaluation_deadline, expiration_cutoff, save_evaluation
 from app.attachments import FILE_COLUMNS, MAX_FILES, UPLOAD_OPENAPI, bind_files, read_uploads, ticket_files
+from app.sla import create_sla, update_sla, sla_response
 
 
 router = APIRouter(prefix="/api/v1")
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
-TicketScope = Literal['visible', 'mine']
+TicketScope = Literal['visible', 'mine', 'todo']
+TicketStatus = Literal['pending_assignment', 'pending_acceptance', 'in_progress',
+                       'awaiting_confirmation', 'closed', 'cancelled']
+Urgency = Literal['MORE_HIGH', 'HIGH', 'MEDIUM', 'LOW']
+TextFilter = Annotated[str | None, Query(max_length=200)]
+EXPORT_LIMIT = 10_000
 BEIJING_TIME = timezone(timedelta(hours=8))
 
 
@@ -41,6 +49,7 @@ class TicketRequest(BaseModel):
     title: Title
     description: Description
     priority: Literal['P1', 'P3'] | None = None
+    urgency: Urgency | None = None
     location: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
     file_ids: list[Identifier] = Field(default_factory=list, max_length=MAX_FILES)
 
@@ -91,7 +100,7 @@ class CancellationDecisionRequest(CancellationRequest):
 
 
 class EvaluationRequest(ActionRequest):
-    rating: Literal['good', 'neutral', 'bad']
+    stars: int = Field(ge=1, le=5)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=10000)] | None = None
 
 
@@ -142,6 +151,8 @@ def ticket_visibility(user: Principal, scope: TicketScope = 'visible') -> tuple[
         if 'submitter' not in user.roles:
             raise forbidden()
         return "t.submitter_id = ?", [user.id]
+    if scope == 'todo':
+        return action_needed(user)
     clauses = ["0"]
     values = []
     if "submitter" in user.roles:
@@ -158,18 +169,38 @@ def ticket_visibility(user: Principal, scope: TicketScope = 'visible') -> tuple[
     return "(" + " OR ".join(clauses) + ")", values
 
 
+def action_needed(user: Principal) -> tuple[str, list[str]]:
+    """Tickets waiting on this user's next step, within what the user can already see."""
+    clauses = ["0"]
+    values = []
+    if "submitter" in user.roles:
+        clauses.append("(t.submitter_id = ? AND t.status = 'awaiting_confirmation')")
+        values.append(user.id)
+    if "handler" in user.roles:
+        clauses.append("(t.assignee_id = ? AND t.status IN ('pending_acceptance', 'in_progress'))")
+        values.append(user.id)
+    groups = user.group_scopes.get("dispatcher", ())
+    if "dispatcher" in user.roles and groups:
+        placeholders = ", ".join("?" for _ in groups)
+        clauses.append(f"(t.group_id IN ({placeholders}) AND t.status = 'pending_assignment')")
+        values.extend(groups)
+    return "(" + " OR ".join(clauses) + ")", values
+
+
 # Keep the old-ticket link in the conversation, shared by detail and list responses.
 TICKET_SELECT = """SELECT t.*, t.id AS ticket_id, s.name AS system,
                    p.employee_number AS engineer_employee_no, c.previous_ticket_id,
-                   (t.accepted_at IS NOT NULL OR t.result_round > 0
-                    OR t.status IN ('in_progress', 'awaiting_confirmation') OR EXISTS (
-                        SELECT 1 FROM ticket_history h WHERE h.ticket_id = t.id
-                        AND (h.from_status IN ('in_progress', 'awaiting_confirmation')
-                             OR h.to_status IN ('in_progress', 'awaiting_confirmation'))
-                    )) AS cancellation_requires_approval FROM tickets t
+                   su.display_name AS submitter_name, au.display_name AS assignee_name, g.name AS group_name,
+                   EXISTS (
+                       SELECT 1 FROM ticket_history h WHERE h.ticket_id = t.id
+                       AND h.to_status IN ('in_progress', 'awaiting_confirmation')
+                   ) AS cancellation_requires_approval FROM tickets t
                    JOIN conversations c ON c.id = t.conversation_id
                    LEFT JOIN service_systems s ON s.id = t.service_system_id
-                   LEFT JOIN iam_profiles p ON p.user_id = t.assignee_id"""
+                   LEFT JOIN iam_profiles p ON p.user_id = t.assignee_id
+                   LEFT JOIN users su ON su.id = t.submitter_id
+                   LEFT JOIN users au ON au.id = t.assignee_id
+                   LEFT JOIN support_groups g ON g.id = t.group_id"""
 
 
 def ticket_response(row: sqlite3.Row) -> dict:
@@ -226,7 +257,7 @@ def create_ticket(
     ).fetchone()
     if system is None:
         raise HTTPException(status_code=422, detail={
-            "code": "invalid_service_system", "message": "请选择有效的测试运维系统",
+            "code": "invalid_service_system", "message": "请选择有效的运维系统",
         })
     now = int(time.time())
     prefix = 'IT' + datetime.fromtimestamp(now, BEIJING_TIME).strftime('%Y%m%d')
@@ -236,40 +267,32 @@ def create_ticket(
         (prefix + '[0-9]' * 4,),
     ).fetchone()
     sequence = int(latest['id'][-4:]) + 1 if latest is not None else 1
-    if sequence > 9999:
-        raise HTTPException(status_code=409, detail={
-            'code': 'ticket_number_exhausted', 'message': '当日工单编号已用完，请联系管理员',
-        })
     ticket_id = f'{prefix}{sequence:04d}'
+    urgency = body.urgency or {'P1': 'MORE_HIGH', 'P3': 'MEDIUM'}.get(body.priority) or 'MEDIUM'
     connection.execute(
         """INSERT INTO tickets (id, conversation_id, submitter_id, service_system_id, group_id,
-           title, description, department, email, location, created_at, updated_at, priority)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           title, description, department, email, location, created_at, updated_at, priority, urgency)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (ticket_id, conversation_id, user.id, body.service_system_id, system["group_id"],
          body.title, body.description, user.department, user.email, body.location or user.location, now, now,
-         body.priority),
+         body.priority, urgency),
     )
     connection.execute(
         """INSERT INTO ticket_history (ticket_id, action, actor_id, from_status, to_status, created_at)
            VALUES (?, 'created', ?, NULL, 'pending_assignment', ?)""", (ticket_id, user.id, now),
     )
+    create_sla(connection, ticket_id, urgency, now)
     bind_files(connection, body.file_ids, user.id, ticket_id)
     result = ticket_response(connection.execute(TICKET_SELECT + " WHERE t.id = ?", (ticket_id,)).fetchone())
     return {**result, "files": ticket_files(connection, ticket_id)}
 
 
-@router.get("/tickets")
-def list_tickets(
-    user: CurrentUser, connection: Database,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-    q: Annotated[str | None, Query(max_length=200)] = None,
-    status: Literal['pending_assignment', 'pending_acceptance', 'in_progress',
-                    'awaiting_confirmation', 'closed', 'cancelled'] | None = None,
-    service_system_id: Annotated[str | None, Query(max_length=128)] = None,
-    scope: TicketScope = 'visible',
-):
-    predicate, values = ticket_visibility(user, scope)
+def contains(column: str) -> str:
+    return f" AND instr(lower(coalesce({column}, '')), lower(?)) > 0"
+
+
+def ticket_filters(predicate, values, q, status, service_system_id, *, urgency=None, ticket_no=None,
+                   title=None, assignee=None, submitter=None):
     if q and q.strip():
         predicate += """ AND (instr(lower(t.title), lower(?)) > 0 OR t.id = ?
                         OR instr(lower(t.description), lower(?)) > 0 OR EXISTS (
@@ -277,12 +300,45 @@ def list_tickets(
                             WHERE search_system.id = t.service_system_id
                             AND instr(lower(search_system.name), lower(?)) > 0))"""
         values.extend([q.strip()] * 4)
-    if status is not None:
-        predicate += " AND t.status = ?"
-        values.append(status)
+    if status:
+        statuses = [status] if isinstance(status, str) else list(dict.fromkeys(status))
+        predicate += f" AND t.status IN ({', '.join('?' for _ in statuses)})"
+        values.extend(statuses)
     if service_system_id is not None:
         predicate += " AND t.service_system_id = ?"
         values.append(service_system_id)
+    if urgency is not None:
+        predicate += " AND t.urgency = ?"
+        values.append(urgency)
+    # Column filters of the legacy list header match substrings, people by display name.
+    for column, value in (("t.id", ticket_no), ("t.title", title),
+                          ("(SELECT display_name FROM users WHERE id = t.assignee_id)", assignee),
+                          ("(SELECT display_name FROM users WHERE id = t.submitter_id)", submitter)):
+        if value and value.strip():
+            predicate += contains(column)
+            values.append(value.strip())
+    return predicate, values
+
+
+@router.get("/tickets")
+def list_tickets(
+    user: CurrentUser, connection: Database,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    q: TextFilter = None,
+    status: Annotated[list[TicketStatus] | None, Query(max_length=6)] = None,
+    service_system_id: Annotated[str | None, Query(max_length=128)] = None,
+    scope: TicketScope = 'visible',
+    urgency: Urgency | None = None,
+    ticket_no: TextFilter = None,
+    title: TextFilter = None,
+    assignee: TextFilter = None,
+    submitter: TextFilter = None,
+):
+    predicate, values = ticket_filters(
+        *ticket_visibility(user, scope), q, status, service_system_id,
+        urgency=urgency, ticket_no=ticket_no, title=title, assignee=assignee, submitter=submitter,
+    )
     with connection:
         connection.execute("BEGIN")
         total = connection.execute("SELECT COUNT(*) FROM tickets t WHERE " + predicate, values).fetchone()[0]
@@ -291,6 +347,89 @@ def list_tickets(
             [*values, limit, offset],
         ).fetchall()
     return {"items": [ticket_response(row) for row in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def csv_text(value) -> str:
+    text = '' if value is None else str(value)
+    # Spreadsheet applications may evaluate formulas even in quoted CSV cells.
+    if text.lstrip().startswith(('=', '+', '-', '@')) or text.startswith(('\t', '\r', '\n')):
+        return "'" + text
+    return text
+
+
+@router.get('/tickets/export')
+def export_tickets(
+    connection: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    status: TicketStatus | None = None,
+    service_system_id: Annotated[str | None, Query(max_length=128)] = None,
+    group_id: Identifier | None = None,
+):
+    # Authorization, count and rows use one snapshot, including active group scopes.
+    with connection:
+        connection.execute('BEGIN')
+        user = get_current_user(connection, credentials)
+        if 'manager' not in user.roles:
+            raise forbidden()
+        groups = user.group_scopes.get('manager', ())
+        if group_id is not None:
+            require_group_scope(user, 'manager', group_id)
+            groups = (group_id,)
+        placeholders = ', '.join('?' for _ in groups) or 'NULL'
+        predicate, values = ticket_filters(
+            f't.group_id IN ({placeholders})', list(groups), q, status, service_system_id,
+        )
+        count = connection.execute('SELECT COUNT(*) FROM tickets t WHERE ' + predicate, values).fetchone()[0]
+        if count > EXPORT_LIMIT:
+            raise HTTPException(status_code=422, detail={
+                'code': 'export_limit_exceeded',
+                'message': f'单次最多导出{EXPORT_LIMIT}张工单，请缩小查询范围',
+            })
+        rows = connection.execute(
+            """SELECT t.*, s.name AS system_name, g.name AS group_name,
+                      u.display_name AS submitter_name, p.employee_number AS submitter_number,
+                      h.display_name AS handler_name, hp.employee_number AS handler_number
+               FROM tickets t
+               LEFT JOIN service_systems s ON s.id = t.service_system_id
+               JOIN support_groups g ON g.id = t.group_id
+               JOIN users u ON u.id = t.submitter_id
+               LEFT JOIN iam_profiles p ON p.user_id = t.submitter_id
+               LEFT JOIN users h ON h.id = t.assignee_id
+               LEFT JOIN iam_profiles hp ON hp.user_id = t.assignee_id
+               WHERE """ + predicate + ' ORDER BY t.created_at DESC, t.id DESC', values,
+        ).fetchall()
+
+    statuses = {'pending_assignment': '待分派', 'pending_acceptance': '待接单',
+                'in_progress': '处理中', 'awaiting_confirmation': '待员工确认',
+                'closed': '已关闭', 'cancelled': '已撤销'}
+    urgencies = {'MORE_HIGH': '最紧急', 'HIGH': '高', 'MEDIUM': '中', 'LOW': '低'}
+    fields = ('id', 'title', 'description', 'status', 'urgency', 'system_name', 'group_name',
+              'submitter_name', 'submitter_number', 'department', 'email', 'location',
+              'handler_name', 'handler_number', 'created_at', 'updated_at', 'accepted_at',
+              'result_submitted_at', 'confirmed_at', 'closed_at', 'cancelled_at')
+    output = io.StringIO(newline='')
+    writer = csv.writer(output)
+    writer.writerow(('工单编号', '标题', '描述', '状态', '紧急度', '运维系统', '处理组',
+                     '提单人', '提单人工号', '部门', '邮箱', 'Base地', '当前处理人', '处理人工号',
+                     '创建时间', '更新时间', '接单时间', '最近提交结果时间', '员工确认时间', '关闭时间', '撤销时间'))
+    for row in rows:
+        record = dict(row)
+        record['status'] = statuses[record['status']]
+        record['urgency'] = urgencies[record['urgency']]
+        for field in fields[14:]:
+            record[field] = '' if record[field] is None else datetime.fromtimestamp(
+                record[field], BEIJING_TIME,
+            ).isoformat()
+        for field in ('submitter_number', 'handler_number'):
+            if record[field]:
+                record[field] = "'" + record[field]
+        writer.writerow(csv_text(record[field]) for field in fields)
+    filename = 'tickets-' + datetime.now(BEIJING_TIME).strftime('%Y%m%d-%H%M%S') + '.csv'
+    return Response(output.getvalue().encode('utf-8-sig'), media_type='text/csv', headers={
+        'Content-Disposition': f'attachment; filename="{filename}"',
+        'X-Export-Count': str(count),
+    })
 
 
 @router.get("/tickets/{ticket_id}")
@@ -317,15 +456,35 @@ def get_ticket(ticket_id: str, user: CurrentUser, connection: Database, scope: T
             'SELECT * FROM evaluation_history WHERE ticket_id = ? ORDER BY id', (ticket_id,),
         ).fetchall()
         files = ticket_files(connection, ticket_id)
-        deadline = evaluation_deadline(row['closed_at']) if row['status'] == 'closed' and row['closed_at'] is not None else None
+        # Display names for every person referenced by this ticket, so clients avoid raw account ids.
+        people = {person['id']: person['display_name'] for person in connection.execute(
+            """SELECT id, display_name FROM users WHERE id IN (
+                   SELECT actor_id FROM ticket_history WHERE ticket_id = ?1
+                   UNION SELECT from_assignee_id FROM ticket_history WHERE ticket_id = ?1
+                   UNION SELECT to_assignee_id FROM ticket_history WHERE ticket_id = ?1
+                   UNION SELECT handler_id FROM ticket_results WHERE ticket_id = ?1
+                   UNION SELECT actor_id FROM evaluation_history WHERE ticket_id = ?1
+                   UNION SELECT submitter_id FROM tickets WHERE id = ?1
+                   UNION SELECT assignee_id FROM tickets WHERE id = ?1)""", (ticket_id,),
+        ).fetchall()}
+        deadline = evaluation_deadline(row['closed_at']) if row['status'] == 'closed' else None
     return {**ticket_response(row), "files": files, "history": [dict(event) for event in history],
             "results": [dict(result) for result in results],
             "cancellation_requests": [dict(request) for request in cancellations],
             "evaluation": dict(evaluation) if evaluation is not None else None,
             "evaluation_history": [dict(event) for event in evaluation_history],
-            "evaluation_deadline_at": deadline,
+            "evaluation_deadline_at": deadline, "people": people,
             "evaluation_locked": deadline is None or int(time.time()) >= deadline
             or evaluation is not None and evaluation['source'] == 'automatic'}
+
+
+@router.get('/tickets/{ticket_id}/sla')
+def get_sla(ticket_id: str, user: CurrentUser, connection: Database):
+    with connection:
+        connection.execute('BEGIN')
+        ticket = action_ticket(connection, user, ticket_id)
+        sla = connection.execute('SELECT * FROM ticket_sla WHERE ticket_id = ?', (ticket_id,)).fetchone()
+    return sla_response(ticket, sla, int(time.time()))
 
 
 def action_ticket(connection: sqlite3.Connection, user: Principal, ticket_id: str):
@@ -385,17 +544,14 @@ def save_action(
         confirmed_at = now
     closed_at = now if status == 'closed' else ticket['closed_at']
     cancelled_at = now if status == 'cancelled' else ticket['cancelled_at']
-    changed = connection.execute(
+    connection.execute(
         """UPDATE tickets SET status = ?, assignee_id = ?, assigned_at = ?, accepted_at = ?,
            result_round = ?, result_submitted_at = ?, confirmed_at = ?, closed_at = ?, cancelled_at = ?,
-           version = version + 1, updated_at = ? WHERE id = ? AND version = ?""",
+           version = version + 1, updated_at = ? WHERE id = ?""",
         (status, assignee_id, assigned_at, accepted_at, result_round, result_submitted_at,
-         confirmed_at, closed_at, cancelled_at, now, ticket["id"], ticket["version"]),
+         confirmed_at, closed_at, cancelled_at, now, ticket["id"]),
     )
-    if changed.rowcount != 1:
-        raise HTTPException(status_code=409, detail={
-            "code": "version_conflict", "message": "工单已更新，请重新读取后再操作",
-        })
+    update_sla(connection, ticket, action, status, now)
     connection.execute(
         """INSERT INTO ticket_history
            (ticket_id, action, actor_id, from_status, to_status, created_at,
@@ -417,22 +573,17 @@ def save_action(
 
 
 @router.post("/attachments", status_code=201, openapi_extra=UPLOAD_OPENAPI)
-async def upload_attachments(
-    request: Request, user: CurrentUser, connection: Database,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-):
+async def upload_attachments(request: Request, user: CurrentUser, connection: Database):
+    # Authenticate before reading the body so anonymous uploads are rejected early.
     mutation_submitter(user)
     uploads = await read_uploads(request)
-    # Recheck identity after receiving the body and acquiring the write lock.
     with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        user = mutation_submitter(get_current_user(connection, credentials))
         items = save_uploads(connection, user, uploads)
     return {"items": items}
 
 
 def save_uploads(connection: sqlite3.Connection, user: Principal, uploads: list[tuple[str, str, bytes]]) -> list[dict]:
-    # Caller owns the transaction and rechecks the employee after acquiring its lock.
+    # Caller owns the transaction.
     items = []
     for name, content_type, content in uploads:
         file_id = str(uuid4())
@@ -664,16 +815,15 @@ def evaluate_ticket(ticket_id: str, body: EvaluationRequest, user: ActionUser, c
     existing = connection.execute(
         'SELECT source FROM ticket_evaluations WHERE ticket_id = ?', (ticket_id,),
     ).fetchone()
-    if (ticket['closed_at'] is None or now >= evaluation_deadline(ticket['closed_at'])
-            or existing is not None and existing['source'] == 'automatic'):
+    if now >= evaluation_deadline(ticket['closed_at']) or existing is not None and existing['source'] == 'automatic':
         raise HTTPException(status_code=409, detail={
             'code': 'evaluation_locked', 'message': '评价已到期锁定',
         })
-    if body.rating != 'good' and not body.reason:
+    if body.stars <= 3 and not body.reason:
         raise HTTPException(status_code=422, detail={
-            'code': 'evaluation_reason_required', 'message': '中评和差评必须填写原因',
+            'code': 'evaluation_reason_required', 'message': '三星及以下评价必须填写留言',
         })
-    save_evaluation(connection, ticket, body.rating, body.reason or None, 'active', user.id, now)
+    save_evaluation(connection, ticket, body.stars, body.reason or None, 'active', user.id, now)
     return ticket_response(connection.execute(TICKET_SELECT + ' WHERE t.id = ?', (ticket_id,)).fetchone())
 
 
@@ -693,15 +843,19 @@ def evaluation_statistics(
         rows = connection.execute(
             f"""SELECT e.source, e.rating, COUNT(*) AS count FROM tickets t
                 JOIN ticket_evaluations e ON e.ticket_id = t.id
-                WHERE t.status = 'closed' AND t.closed_at IS NOT NULL AND t.group_id IN ({placeholders})
+                WHERE t.status = 'closed' AND t.group_id IN ({placeholders})
                 GROUP BY e.source, e.rating""", groups,
         ).fetchall()
         totals = connection.execute(
             f"""SELECT COUNT(*) AS closed_total,
                 COALESCE(SUM(e.ticket_id IS NULL AND t.closed_at < ?), 0) AS overdue_unevaluated
                 FROM tickets t LEFT JOIN ticket_evaluations e ON e.ticket_id = t.id
-                WHERE t.status = 'closed' AND t.closed_at IS NOT NULL AND t.group_id IN ({placeholders})""",
+                WHERE t.status = 'closed' AND t.group_id IN ({placeholders})""",
             (expiration_cutoff(now), *groups),
+        ).fetchone()
+        stars = connection.execute(
+            f"""SELECT AVG(e.stars) AS average FROM tickets t JOIN ticket_evaluations e ON e.ticket_id = t.id
+                WHERE t.status = 'closed' AND e.source = 'active' AND t.group_id IN ({placeholders})""", groups,
         ).fetchone()
     counts = {source: dict.fromkeys(('good', 'neutral', 'bad'), 0) for source in ('active', 'automatic')}
     for row in rows:
@@ -714,4 +868,5 @@ def evaluation_statistics(
             'active_total': active, 'automatic_total': automatic,
             'unevaluated_total': closed - active - automatic,
             'overdue_unevaluated': totals['overdue_unevaluated'],
-            'participation_rate': active / closed if closed else None}
+            'participation_rate': active / closed if closed else None,
+            'average_stars': round(stars['average'], 2) if stars['average'] is not None else None}

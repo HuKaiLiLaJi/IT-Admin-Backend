@@ -1,0 +1,6 @@
+{
+  "MORE_HIGH": {"response_minutes": 15, "resolution_hours": 4},
+  "HIGH": {"response_minutes": 60, "resolution_hours": 8},
+  "MEDIUM": {"response_minutes": 480, "resolution_hours": 24},
+  "LOW": {"response_minutes": 1440, "resolution_hours": 72}
+}

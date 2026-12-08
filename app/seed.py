@@ -1,6 +1,8 @@
 """Explicit, non-destructive local test data initialization."""
 
+import argparse
 import secrets
+from pathlib import Path
 
 from app.auth import password_key
 from app.database import connect, database_path, initialize_database
@@ -13,6 +15,18 @@ ROLES = (
 )
 GROUPS = (("test-it", "测试 IT 组"), ("test-admin", "测试行政组"))
 SYSTEMS = (("test-office", "测试办公系统", "test-it"), ("test-facility", "测试行政设施", "test-admin"))
+# IDs stay fixed when names or display order are updated.
+FORM_SYSTEMS = (
+    ("it-01", "网络问题"), ("it-02", "电脑问题"), ("it-03", "软件问题"),
+    ("it-04", "会议支持"), ("it-05", "IE 精益管理平台"), ("it-06", "邮箱"),
+    ("it-07", "加密"), ("it-08", "BPM"), ("it-09", "共享盘"),
+    ("it-10", "EHR"), ("it-11", "CRM"), ("it-12", "商旅费控"),
+    ("it-13", "网盘"), ("it-14", "章鱼"), ("it-15", "BI"),
+    ("it-16", "SAP-FICO"), ("it-17", "SAP-SD"), ("it-18", "SAP-MM"),
+    ("it-19", "SAP-PP"), ("it-20", "非生产性SRM"), ("it-21", "生产性SRM"),
+    ("it-22", "MES\\WMS"), ("it-23", "APS"), ("it-24", "QMS"),
+    ("it-25", "PLM"), ("it-26", "禅道"), ("it-27", "IAM"),
+)
 USERS = (
     ("submitter", "测试提交人", "submitter", None),
     ("submitter_other", "另一测试提交人", "submitter", None),
@@ -59,7 +73,37 @@ def seed_test_data(path) -> int:
     return inserted
 
 
+def sync_form_options(path) -> int:
+    """Add observed systems to an initialized test database in one transaction."""
+    with connect(path) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if connection.execute(
+            "SELECT 1 FROM support_groups WHERE id = 'test-it' AND active = 1",
+        ).fetchone() is None:
+            raise ValueError("请先初始化并启用测试 IT 组")
+        inserted = 0
+        for system_id, name in FORM_SYSTEMS:
+            inserted += connection.execute(
+                "INSERT INTO service_systems (id, name, group_id) VALUES (?, ?, 'test-it') "
+                "ON CONFLICT(id) DO NOTHING", (system_id, name),
+            ).rowcount
+        for system_id, name, group_id in SYSTEMS:
+            connection.execute(
+                "UPDATE service_systems SET active = 0 WHERE id = ? AND name = ? AND group_id = ?",
+                (system_id, name, group_id),
+            )
+    return inserted
+
+
 if __name__ == "__main__":
-    path = database_path()
-    count = seed_test_data(path)
-    print(f"Created {count} local test accounts. Database: {path}")
+    parser = argparse.ArgumentParser(description="初始化测试账号或同步表单下拉配置")
+    parser.add_argument("--database", type=Path, help="目标测试数据库路径")
+    parser.add_argument("--sync-form-options", action="store_true", help="导入27个运维系统并停用原测试分类")
+    args = parser.parse_args()
+    path = args.database or database_path()
+    if args.sync_form_options:
+        count = sync_form_options(path)
+        print(f"Added {count} service systems. Database: {path}")
+    else:
+        count = seed_test_data(path)
+        print(f"Created {count} local test accounts. Database: {path}")

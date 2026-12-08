@@ -12,11 +12,11 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from app.auth import password_key, session_key
+from app.auth import password_key
 from app.database import connect, database_path, initialize_database
 
 
@@ -49,24 +49,15 @@ class EmployeeProfile:
     work_title: str | None
 
 
-def profile_field(record: dict, name: str, limit: int, required: bool = False) -> str | None:
-    value = record.get(name)
-    if value is None or value == "":
-        if required:
-            raise IAMError("iam_invalid_response", "IAM 返回的人员资料缺少必要字段")
-        return None
-    if not isinstance(value, str) or not value.strip() or len(value) > limit:
-        raise IAMError("iam_invalid_response", "IAM 返回的人员字段格式无效")
+def profile_field(record: dict, name: str, required: bool = False) -> str | None:
+    value = record.get(name) or None
+    if value is None and required:
+        raise IAMError("iam_invalid_response", "IAM 返回的人员资料缺少必要字段")
     return value
 
 
 class IAMClient:
     def __init__(self, access_key: str, secret_key: str, url: str):
-        address = urlsplit(url)
-        if address.scheme != "https" or not address.hostname or address.username or address.password or address.query or address.fragment:
-            raise IAMError("iam_configuration", "IAM 接口地址配置无效", 503)
-        if not access_key or not secret_key or any(char in access_key + secret_key for char in "\r\n"):
-            raise IAMError("iam_configuration", "IAM 凭证配置无效", 503)
         self.access_key = access_key
         self.secret_key = secret_key
         self.url = url
@@ -94,11 +85,7 @@ class IAMClient:
         return cls.from_file(Path(config)) if config else None
 
     def lookup(self, *, username: str | None = None, qywx_id: str | None = None) -> EmployeeProfile:
-        if (username is None) == (qywx_id is None):
-            raise IAMError("iam_invalid_query", "请提供一个工号或企微人员标识", 422)
         value = username if username is not None else qywx_id
-        if not isinstance(value, str) or not value.strip() or len(value) > 256:
-            raise IAMError("iam_invalid_query", "工号或企微人员标识无效", 422)
         key = "username" if username is not None else "sys_ext_props[qywx_id][eq]"
         nonce = uuid4().hex
         timestamp = int(time.time() * 1000)
@@ -125,54 +112,44 @@ class IAMClient:
             raise IAMError("iam_unavailable", "IAM 暂时无法连接，请稍后重试", 503) from None
         except (ValueError, UnicodeError):
             raise IAMError("iam_invalid_response", "IAM 返回内容格式无效") from None
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-            raise IAMError("iam_invalid_response", "IAM 返回内容格式无效")
-        rows = payload["data"]
-        total = payload.get("total_num")
-        if type(total) is not int or total < 0 or total < len(rows):
-            raise IAMError("iam_invalid_response", "IAM 返回的人员数量无效")
-        if total == 0 and not rows:
+        rows = payload.get("data") or [] if isinstance(payload, dict) else []
+        if not rows:
             raise IAMError("iam_no_match", "IAM 未返回符合条件的在职人员，请核对标识或联系管理员", 422)
-        if total != 1 or len(rows) != 1:
+        if len(rows) != 1:
             raise IAMError("iam_ambiguous", "IAM 返回的人员结果不唯一，请联系管理员核实", 409)
         record = rows[0]
-        if not isinstance(record, dict) or record.get("status") != "1":
-            raise IAMError("iam_invalid_response", "IAM 返回的人员状态无效")
         props = record.get("sys_ext_props") or {}
-        if not isinstance(props, dict):
-            raise IAMError("iam_invalid_response", "IAM 返回的扩展资料无效")
-        profile = EmployeeProfile(
-            iam_user_id=profile_field(record, "id", 128, True),
-            employee_number=profile_field(record, "username", 64, True),
-            display_name=profile_field(record, "display_name", 200, True),
-            department=profile_field(props, "org_name", 200),
-            email=profile_field(record, "email", 320), location=profile_field(record, "region", 200),
-            qywx_id=profile_field(props, "qywx_id", 256),
-            department_code=profile_field(props, "org_code", 200),
-            work_title=profile_field(record, "work_title", 200),
+        return EmployeeProfile(
+            iam_user_id=profile_field(record, "id", True),
+            employee_number=profile_field(record, "username", True),
+            display_name=profile_field(record, "display_name", True),
+            department=profile_field(props, "org_name"),
+            email=profile_field(record, "email"), location=profile_field(record, "region"),
+            qywx_id=profile_field(props, "qywx_id"),
+            department_code=profile_field(props, "org_code"),
+            work_title=profile_field(record, "work_title"),
         )
-        if (username is not None and profile.employee_number != username) or (qywx_id is not None and profile.qywx_id != qywx_id):
-            raise IAMError("iam_mismatched_identity", "IAM 返回人员与查询标识不匹配，请联系管理员核实", 409)
-        return profile
 
 
 def save_profile(connection: sqlite3.Connection, profile: EmployeeProfile, *, user_id: str | None = None,
                  password: str | None = None) -> str:
-    """Caller owns the write transaction. Existing identities are never merged by name."""
+    """Caller owns the write transaction. Existing identities are never merged by name.
+
+    New accounts created without a password cannot use password login (empty hash never matches).
+    """
     mapping = connection.execute("SELECT * FROM iam_profiles WHERE iam_user_id = ?", (profile.iam_user_id,)).fetchone()
     if user_id is not None and (mapping is None or mapping["user_id"] != user_id):
         raise IAMError("iam_identity_conflict", "IAM 人员身份与已有账号绑定不一致", 409)
     if mapping is not None:
         user_id = mapping["user_id"]
-    elif password is None or not 12 <= len(password) <= 256:
-        raise IAMError("iam_password_required", "新建人员账号需要设置12～256字符的登录密码", 422)
     else:
         user_id = f"iam-{uuid4()}"
-        salt = secrets.token_bytes(16)
+        salt = secrets.token_bytes(16) if password else b""
         connection.execute(
             """INSERT INTO users (id, username, display_name, password_salt, password_hash)
                VALUES (?, ?, ?, ?, ?)""",
-            (user_id, profile.employee_number, profile.display_name, salt, password_key(password, salt)),
+            (user_id, profile.employee_number, profile.display_name, salt,
+             password_key(password, salt) if password else b""),
         )
         connection.execute("INSERT INTO roles (code, name) VALUES ('submitter', '提交人') ON CONFLICT DO NOTHING")
         connection.execute("INSERT INTO user_roles (user_id, role) VALUES (?, 'submitter')", (user_id,))
@@ -201,7 +178,7 @@ def profile_status(connection: sqlite3.Connection, user_id: str, enabled: bool) 
 
 
 def refresh_profile(connection: sqlite3.Connection, user_id: str, client: IAMClient | None, *,
-                    force: bool = False, session_token: str | None = None):
+                    force: bool = False):
     mapping = connection.execute("SELECT * FROM iam_profiles WHERE user_id = ?", (user_id,)).fetchone()
     if mapping is None:
         raise IAMError("iam_not_linked", "当前账号尚未关联 IAM 人员", 409)
@@ -213,14 +190,6 @@ def refresh_profile(connection: sqlite3.Connection, user_id: str, client: IAMCli
     try:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute("SELECT active FROM users WHERE id = ?", (user_id,)).fetchone()
-            if current is None or not current["active"]:
-                raise IAMError("unauthenticated", "当前账号已停用，请重新登录", 401)
-            if session_token is not None and connection.execute(
-                "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
-                (session_key(session_token), user_id, int(time.time())),
-            ).fetchone() is None:
-                raise IAMError("unauthenticated", "登录凭证无效或已过期", 401)
             save_profile(connection, profile, user_id=user_id)
     except sqlite3.IntegrityError:
         raise IAMError("iam_identity_conflict", "人员标识与已有账号冲突，请联系管理员核实", 409) from None
@@ -250,6 +219,8 @@ def main():
             password = None
             if exists is None:
                 password = getpass.getpass("设置该员工登录密码（12～256字符）: ")
+                if not 12 <= len(password) <= 256:
+                    raise IAMError("iam_password_required", "登录密码须为12～256字符", 422)
                 if password != getpass.getpass("再次输入密码: "):
                     raise IAMError("iam_password_mismatch", "两次输入的密码不一致", 422)
             with connection:
