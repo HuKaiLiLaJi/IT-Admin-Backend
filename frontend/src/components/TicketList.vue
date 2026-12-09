@@ -126,7 +126,7 @@ const columns = [
   { colKey: "id", title: "编号", width: 156 },
   { colKey: "title", title: "标题", ellipsis: true, minWidth: 220 },
   { colKey: "system", title: "运维系统", width: 120, ellipsis: true },
-  { colKey: "status", title: "状态", width: 120 },
+  { colKey: "status", title: "状态", width: 132 },
   { colKey: "type", title: "单据类型", width: 120 },
   { colKey: "assignee", title: "当前处理人", width: 120, ellipsis: true },
   { colKey: "submitter", title: "提单人", width: 120, ellipsis: true },

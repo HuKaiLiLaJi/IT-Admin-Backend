@@ -11,7 +11,7 @@ export const intake = reactive({ conversation: null, previousTicket: null, uploa
 export const tabs = reactive({ portal: [], workspace: [] });
 
 export function emptyIntake() {
-  return { location: session.user?.location || "", service_system_id: undefined, title: "", description: "" };
+  return { location: session.user?.location || "", service_system_id: undefined, assignee_id: undefined, title: "", description: "" };
 }
 
 export function resetIntake(previousTicket = null) {

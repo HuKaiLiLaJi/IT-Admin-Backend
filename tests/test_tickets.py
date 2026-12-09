@@ -408,7 +408,7 @@ class TicketTests(TicketHTTPTestCase):
             self.assertEqual(self.request(url, "POST", invalid, token)[0], 422)
         for key, value in (("title", "x" * 201), ("description", "x" * 10001),
                            ("submitter_id", "test-submitter_other"), ("status", "closed"),
-                           ("group_id", "test-admin"), ("assignee_id", "test-handler"), ("issue_id", "fake")):
+                           ("group_id", "test-admin"), ("assignee_id", "test-handler_other"), ("issue_id", "fake")):
             self.assertEqual(self.request(url, "POST", {**valid, key: value}, token)[0], 422)
         self.assertEqual(self.request(url, "POST", valid, other)[0], 404)
         self.assertEqual(self.request(f"/api/v1/conversations/{conversation_id}", token=other)[0], 404)

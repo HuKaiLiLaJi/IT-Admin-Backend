@@ -39,11 +39,16 @@
       <div class="form-grid-1">
         <div class="legacy-field">
           <label class="legacy-label">IT工程师</label>
-          <t-input disabled placeholder="提交后由分派人员指定"><template #suffix-icon><search-icon /></template></t-input>
+          <t-select
+            v-model="intake.form.assignee_id" filterable clearable :disabled="!intake.form.service_system_id"
+            :placeholder="intake.form.service_system_id ? '不指定则由分派人员指定' : '请先选择运维系统'"
+          >
+            <t-option v-for="engineer in engineers" :key="engineer.id" :value="engineer.id" :label="engineer.display_name" />
+          </t-select>
         </div>
         <div class="legacy-field">
           <label class="legacy-label"><span class="required">*</span>运维系统</label>
-          <t-select v-model="intake.form.service_system_id" filterable placeholder="" :status="errors.system ? 'error' : 'default'">
+          <t-select v-model="intake.form.service_system_id" filterable placeholder="" :status="errors.system ? 'error' : 'default'" @change="systemChanged">
             <t-option v-for="system in session.systems" :key="system.id" :value="system.id" :label="system.name" />
           </t-select>
         </div>
@@ -51,11 +56,11 @@
           <label class="legacy-label"><span class="required">*</span>标题</label>
           <t-input v-model="intake.form.title" :maxlength="200" :status="errors.title ? 'error' : 'default'" />
         </div>
-        <div class="legacy-field">
+        <div class="legacy-field" @paste="pasteImages">
           <label class="legacy-label"><span class="required">*</span>描述</label>
           <t-textarea
             v-model="intake.form.description" class="desc-input" :maxlength="10000" :autosize="{ minRows: 8, maxRows: 16 }"
-            :status="errors.description ? 'error' : 'default'" placeholder="问题现象、发生时间、影响范围，以及已尝试的操作"
+            :status="errors.description ? 'error' : 'default'" placeholder="问题现象、发生时间、影响范围，以及已尝试的操作；可直接粘贴截图，自动作为附件"
           />
         </div>
         <div class="legacy-field">
@@ -86,6 +91,7 @@ import { useRoute, useRouter } from "vue-router";
 import { MessagePlugin } from "tdesign-vue-next";
 import { AttachIcon, CloseIcon, CloudUploadIcon, HelpCircleIcon, SearchIcon } from "tdesign-icons-vue-next";
 import { api, uploadFiles } from "../api.js";
+import { pastedImages } from "../paste.js";
 import { intake, resetIntake, session, soon } from "../session.js";
 import { fileSize, locations } from "../labels.js";
 
@@ -94,17 +100,50 @@ const router = useRouter();
 const fileInput = ref();
 const busy = ref(false);
 const errors = reactive({ system: false, title: false, description: false });
+const engineers = ref([]);
 
 onMounted(() => {
   const previous = typeof route.query.previous === "string" ? route.query.previous : null;
   if (previous && intake.previousTicket !== previous) resetIntake(previous);
   if (!intake.form.location && session.user.location) intake.form.location = session.user.location;
+  loadEngineers();
 });
 
-function pickFiles(event) {
-  intake.files = [...intake.files, ...event.target.files].slice(0, 5);
+// Engineers belong to the system's support group, so the choice resets when the system changes.
+function systemChanged() {
+  intake.form.assignee_id = undefined;
+  loadEngineers();
+}
+
+async function loadEngineers() {
+  const systemId = intake.form.service_system_id;
+  engineers.value = [];
+  if (!systemId) return;
+  try {
+    const items = (await api(`/api/v1/service-systems/${encodeURIComponent(systemId)}/handlers`)).items;
+    if (intake.form.service_system_id === systemId) engineers.value = items;
+  } catch (error) {
+    MessagePlugin.error(error.message);
+  }
+}
+
+function addFiles(files) {
+  if (intake.files.length + files.length > 5) MessagePlugin.warning("附件最多 5 个，超出部分未添加");
+  intake.files = [...intake.files, ...files].slice(0, 5);
   intake.uploadedIds = [];
+}
+
+function pickFiles(event) {
+  addFiles([...event.target.files]);
   event.target.value = "";
+}
+
+function pasteImages(event) {
+  if (intake.conversation?.ticket_id) return;
+  const images = pastedImages(event);
+  if (!images.length) return;
+  addFiles(images);
+  MessagePlugin.success(`已将 ${images.length} 张截图添加为附件`);
 }
 
 function removeFile(index) {
@@ -129,6 +168,7 @@ async function submit() {
     }
     const body = { ...form, file_ids: intake.uploadedIds };
     if (!body.location) delete body.location;
+    if (!body.assignee_id) delete body.assignee_id;
     const ticket = await api(`/api/v1/conversations/${encodeURIComponent(intake.conversation.id)}/ticket`, { method: "POST", body });
     resetIntake();
     router.replace({ path: "/catalog/it-service/submitted", query: { id: ticket.id, title: ticket.title } });

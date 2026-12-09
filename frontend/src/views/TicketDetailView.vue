@@ -404,7 +404,12 @@ const handlerOptions = (excludeCurrent) => candidates.value
   .filter((user) => !excludeCurrent || user.id !== ticket.value.assignee_id).map((user) => [user.id, user.display_name]);
 
 function transfer() {
-  if (!isDispatcher.value) return { key: "transfer", label: "转交", icon: Share1Icon, run: () => MessagePlugin.info("转交需由本组分派人员操作") };
+  if (!isDispatcher.value) {
+    // Engineers hand the ticket back; the dispatcher then picks who takes it.
+    return action("return", "退回", RollbackIcon, "returns", [reason("退回原因")], {
+      message: "退回后单据回到新建（待分派），由本组分派人员重新分派。", confirm: "退回",
+    });
+  }
   const options = handlerOptions(true);
   return action("transfer", "转交", Share1Icon, "reassignments", [{ name: "assignee_id", label: "转交给", options }, reason("转交原因")], {
     message: `当前处理人：${person(ticket.value.assignee_id)}。转交后单据回到新建状态，由新处理人开始处理。`,
@@ -455,7 +460,7 @@ const replyAction = computed(() => {
   const t = ticket.value;
   if (own.value && !["closed", "cancelled"].includes(t.status)) {
     return action("supplement", "添加回复", AddIcon, "supplements", [
-      { name: "description", label: "回复内容", required: false, placeholder: "补充问题信息，原描述保留不变" },
+      { name: "description", label: "回复内容", required: false, placeholder: "补充问题信息，原描述保留不变；可直接粘贴截图" },
       { name: "files", label: "附件", type: "files", required: false },
     ], {
       confirm: "提交",
@@ -520,7 +525,7 @@ async function submitEvaluation() {
 const timeline = computed(() => {
   const t = ticket.value;
   const titles = {
-    created: "创建 单据", assigned: "分派", reassigned: "转交", accepted: "开始处理", note_added: "添加回复",
+    created: "创建 单据", assigned: "分派", reassigned: "转交", returned: "退回", accepted: "开始处理", note_added: "添加回复",
     result_submitted: "提交解决方案", confirmed_unresolved: "驳回解决方案", confirmed_resolved: "确认可关闭",
     cancelled: "撤销单据", cancellation_requested: "申请撤销", cancellation_approved: "批准撤销",
     cancellation_rejected: "驳回撤销", attachments_added: "追加附件", supplement_added: "添加回复",

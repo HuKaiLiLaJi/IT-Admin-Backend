@@ -218,3 +218,78 @@ class TicketActionTests(TicketHTTPTestCase):
         with connect(broken) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertNotIn("assigned_at", [row[1] for row in connection.execute("PRAGMA table_info(tickets)")])
+
+
+class SubmitterAssignmentAndReturnTests(TicketHTTPTestCase):
+    def setUp(self):
+        super().setUp()
+        self.submitter = self.login()
+        self.dispatcher = self.login("dispatcher")
+        self.handler = self.login("handler")
+
+    def create(self, **fields):
+        conversation_id = self.conversation(self.submitter)
+        return self.request(
+            f"/api/v1/conversations/{conversation_id}/ticket", "POST",
+            {"service_system_id": "test-office", "title": "打印机故障", "description": "无法打印", **fields},
+            self.submitter,
+        )
+
+    def act(self, ticket, action, token, **fields):
+        return self.request(
+            f"/api/v1/tickets/{ticket['id']}/{action}", "POST",
+            {"expected_version": ticket["version"], **fields}, token,
+        )
+
+    def test_submitter_lists_engineers_and_names_one_on_intake(self):
+        status, choices, _ = self.request("/api/v1/service-systems/test-office/handlers", token=self.submitter)
+        self.assertEqual(status, 200)
+        self.assertEqual({item["id"] for item in choices["items"]}, {"test-handler", "test-handler_backup"})
+        self.assertEqual(self.request("/api/v1/service-systems/test-office/handlers")[0], 401)
+        self.assertEqual(self.request("/api/v1/service-systems/missing/handlers", token=self.submitter)[1]["items"], [])
+        # An engineer outside the system's group, or unknown, is rejected without creating a ticket.
+        for assignee in ("test-handler_other", "test-dispatcher", "missing"):
+            status, body, _ = self.create(assignee_id=assignee)
+            self.assertEqual((status, body["detail"]["code"]), (422, "invalid_assignee"))
+        status, ticket, _ = self.create(assignee_id="test-handler")
+        self.assertEqual(status, 201)
+        self.assertEqual((ticket["status"], ticket["assignee_id"], ticket["version"]),
+                         ("pending_acceptance", "test-handler", 1))
+        self.assertIsInstance(ticket["assigned_at"], int)
+        status, detail, _ = self.request(f"/api/v1/tickets/{ticket['id']}", token=self.handler)
+        self.assertEqual(status, 200)
+        self.assertEqual([(e["action"], e["actor_id"], e["to_status"], e["to_assignee_id"]) for e in detail["history"]],
+                         [("created", "test-submitter", "pending_assignment", None),
+                          ("assigned", "test-submitter", "pending_acceptance", "test-handler")])
+        # The named engineer can accept directly, and the submitter can still cancel before that.
+        self.assertEqual(self.act(ticket, "accept", self.handler)[0], 200)
+        status, unnamed, _ = self.create()
+        self.assertEqual((status, unnamed["status"], unnamed["assignee_id"]), (201, "pending_assignment", None))
+
+    def test_handler_returns_ticket_to_dispatcher_queue(self):
+        status, ticket, _ = self.create(assignee_id="test-handler")
+        self.assertEqual(status, 201)
+        self.assertEqual(self.act(ticket, "returns", self.dispatcher, reason="不是我")[0], 403)
+        self.assertEqual(self.act(ticket, "returns", self.handler, reason="  ")[0], 422)
+        status, returned, _ = self.act(ticket, "returns", self.handler, reason=" 非本人负责 ")
+        self.assertEqual(status, 200)
+        self.assertEqual((returned["status"], returned["assignee_id"], returned["assigned_at"]),
+                         ("pending_assignment", None, None))
+        self.assertEqual(self.request(f"/api/v1/tickets/{ticket['id']}", token=self.handler)[0], 404)
+        status, ticket, _ = self.act(returned, "assignments", self.dispatcher, assignee_id="test-handler")
+        self.assertEqual(status, 200)
+        status, ticket, _ = self.act(ticket, "accept", self.handler)
+        self.assertEqual(status, 200)
+        status, ticket, _ = self.act(ticket, "returns", self.handler, reason="需行政组配合")
+        self.assertEqual((status, ticket["status"], ticket["accepted_at"]), (200, "pending_assignment", None))
+        status, detail, _ = self.request(f"/api/v1/tickets/{ticket['id']}", token=self.submitter)
+        event = detail["history"][-1]
+        self.assertEqual((event["action"], event["from_status"], event["from_assignee_id"], event["note"]),
+                         ("returned", "in_progress", "test-handler", "需行政组配合"))
+        self.assertEqual(self.act(ticket, "returns", self.handler, reason="重复")[0], 404)
+        # Accepted once, the ticket keeps requiring approval to cancel; a pending request blocks returning.
+        status, ticket, _ = self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler")
+        status, ticket, _ = self.act(ticket, "cancellation-requests", self.submitter, reason="不需要了")
+        self.assertEqual(status, 200)
+        status, body, _ = self.act(ticket, "returns", self.handler, reason="退回")
+        self.assertEqual((status, body["detail"]["code"]), (409, "cancellation_pending"))

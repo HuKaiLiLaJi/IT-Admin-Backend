@@ -23,10 +23,12 @@
             </div>
           </div>
         </template>
-        <t-textarea
-          v-else v-model="values[field.name]" :maxlength="10000" :autosize="{ minRows: 3, maxRows: 8 }"
-          :placeholder="field.placeholder"
-        />
+        <div v-else class="paste-target" @paste="pasteImages">
+          <t-textarea
+            v-model="values[field.name]" :maxlength="10000" :autosize="{ minRows: 3, maxRows: 8 }"
+            :placeholder="field.placeholder"
+          />
+        </div>
       </t-form-item>
     </t-form>
   </t-dialog>
@@ -37,6 +39,7 @@ import { reactive, ref, watch } from "vue";
 import { MessagePlugin } from "tdesign-vue-next";
 import { FileIcon, UploadIcon } from "tdesign-icons-vue-next";
 import { uploadFiles } from "../api.js";
+import { pastedImages } from "../paste.js";
 
 // config: { title, fields, message, confirm, danger, validate(values), run(values, fileIds) }
 const props = defineProps({ config: { type: Object, default: null } });
@@ -54,10 +57,24 @@ watch(() => props.config, (config) => {
   uploaded = [];
 });
 
-function pickFiles(event) {
-  files.value = [...files.value, ...event.target.files].slice(0, 5);
+function addFiles(picked) {
+  if (files.value.length + picked.length > 5) MessagePlugin.warning("附件最多 5 个，超出部分未添加");
+  files.value = [...files.value, ...picked].slice(0, 5);
   uploaded = [];
+}
+
+function pickFiles(event) {
+  addFiles([...event.target.files]);
   event.target.value = "";
+}
+
+// Only dialogs that carry an attachment field turn pasted screenshots into files.
+function pasteImages(event) {
+  if (!props.config?.fields?.some((field) => field.type === "files")) return;
+  const images = pastedImages(event);
+  if (!images.length) return;
+  addFiles(images);
+  MessagePlugin.success(`已将 ${images.length} 张截图添加为附件`);
 }
 
 function removeFile(index) {

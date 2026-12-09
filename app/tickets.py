@@ -52,6 +52,8 @@ class TicketRequest(BaseModel):
     urgency: Urgency | None = None
     location: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
     file_ids: list[Identifier] = Field(default_factory=list, max_length=MAX_FILES)
+    # Engineer named by the submitter; without one the ticket waits for the group's dispatcher.
+    assignee_id: Identifier | None = None
 
 
 class ActionRequest(BaseModel):
@@ -78,6 +80,10 @@ class NoteRequest(ActionRequest):
 
 
 class ReassignmentRequest(AssignmentRequest):
+    reason: Description
+
+
+class ReturnRequest(ActionRequest):
     reason: Description
 
 
@@ -259,6 +265,8 @@ def create_ticket(
         raise HTTPException(status_code=422, detail={
             "code": "invalid_service_system", "message": "请选择有效的运维系统",
         })
+    if body.assignee_id is not None:
+        check_assignee(connection, body.assignee_id, system["group_id"])
     now = int(time.time())
     prefix = 'IT' + datetime.fromtimestamp(now, BEIJING_TIME).strftime('%Y%m%d')
     # Submitter holds BEGIN IMMEDIATE, serializing allocation with ticket/history writes.
@@ -281,6 +289,16 @@ def create_ticket(
         """INSERT INTO ticket_history (ticket_id, action, actor_id, from_status, to_status, created_at)
            VALUES (?, 'created', ?, NULL, 'pending_assignment', ?)""", (ticket_id, user.id, now),
     )
+    if body.assignee_id is not None:
+        connection.execute(
+            """UPDATE tickets SET status = 'pending_acceptance', assignee_id = ?, assigned_at = ?
+               WHERE id = ?""", (body.assignee_id, now, ticket_id),
+        )
+        connection.execute(
+            """INSERT INTO ticket_history (ticket_id, action, actor_id, from_status, to_status, created_at,
+               to_assignee_id, note) VALUES (?, 'assigned', ?, 'pending_assignment', 'pending_acceptance', ?, ?, ?)""",
+            (ticket_id, user.id, now, body.assignee_id, '提单人指定'),
+        )
     create_sla(connection, ticket_id, urgency, now)
     bind_files(connection, body.file_ids, user.id, ticket_id)
     result = ticket_response(connection.execute(TICKET_SELECT + " WHERE t.id = ?", (ticket_id,)).fetchone())
@@ -532,6 +550,8 @@ def save_action(
     accepted_at = ticket["accepted_at"]
     if action in ("assigned", "reassigned"):
         assigned_at, accepted_at = now, None
+    if action == "returned":
+        assigned_at, accepted_at = None, None
     if action == "accepted":
         accepted_at = now
     result_round = ticket['result_round']
@@ -646,6 +666,20 @@ def add_supplement(ticket_id: str, body: SupplementRequest, user: ActionUser, co
     return {**result, "files": ticket_files(connection, ticket_id)}
 
 
+@router.get("/service-systems/{system_id}/handlers")
+def list_system_handlers(system_id: str, user: CurrentUser, connection: Database):
+    # Engineers a submitter may name on the intake form for this system.
+    mutation_submitter(user)
+    rows = connection.execute(
+        """SELECT u.id, u.display_name FROM service_systems ss
+           JOIN support_groups g ON g.id = ss.group_id AND g.active = 1
+           JOIN user_group_scopes s ON s.group_id = g.id AND s.role = 'handler'
+           JOIN users u ON u.id = s.user_id AND u.active = 1
+           WHERE ss.id = ? AND ss.active = 1 ORDER BY u.id""", (system_id,),
+    ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
 @router.get("/support-groups/{group_id}/handlers")
 def list_handlers(group_id: str, user: CurrentUser, connection: Database):
     require_group_scope(user, "dispatcher", group_id)
@@ -685,6 +719,22 @@ def reassign_ticket(ticket_id: str, body: ReassignmentRequest, user: ActionUser,
 def require_current_handler(ticket: sqlite3.Row, user: Principal) -> None:
     if "handler" not in user.roles or ticket["assignee_id"] != user.id:
         raise forbidden()
+
+
+@router.post("/tickets/{ticket_id}/returns")
+def return_ticket(ticket_id: str, body: ReturnRequest, user: ActionUser, connection: Database):
+    # Handlers hand a ticket back to the dispatcher queue; only dispatchers pick the next engineer.
+    ticket = action_ticket(connection, user, ticket_id)
+    require_current_handler(ticket, user)
+    check_action(ticket, body.expected_version, ("pending_acceptance", "in_progress"))
+    pending = connection.execute(
+        "SELECT 1 FROM cancellation_requests WHERE ticket_id = ? AND status = 'pending'", (ticket_id,),
+    ).fetchone()
+    if pending:
+        raise HTTPException(status_code=409, detail={
+            "code": "cancellation_pending", "message": "请先审批提单人的撤销申请",
+        })
+    return save_action(connection, ticket, user, "returned", "pending_assignment", None, body.reason)
 
 
 @router.post("/tickets/{ticket_id}/accept")

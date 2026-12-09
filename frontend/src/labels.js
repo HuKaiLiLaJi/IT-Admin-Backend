@@ -1,10 +1,11 @@
-// Display names follow the legacy IT service platform; both pending states read as "新建".
+// Display names follow the legacy IT service platform; the two "新建" states are told apart.
 export const statusNames = {
-  pending_assignment: "新建", pending_acceptance: "新建", in_progress: "处理中",
+  pending_assignment: "新建（待分派）", pending_acceptance: "新建（待接单）", in_progress: "处理中",
   awaiting_confirmation: "已解决", closed: "已关闭", cancelled: "已取消",
 };
 export const statusFilters = [
-  ["新建", ["pending_assignment", "pending_acceptance"]], ["处理中", ["in_progress"]],
+  ["新建", ["pending_assignment", "pending_acceptance"]], ["新建（待分派）", ["pending_assignment"]],
+  ["新建（待接单）", ["pending_acceptance"]], ["处理中", ["in_progress"]],
   ["已解决", ["awaiting_confirmation"]], ["已关闭", ["closed"]], ["已取消", ["cancelled"]],
 ];
 export const urgencyNames = { MORE_HIGH: "最紧急", HIGH: "高", MEDIUM: "中", LOW: "低" };
