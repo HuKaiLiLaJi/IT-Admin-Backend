@@ -56,7 +56,8 @@ async function onAccount({ value }) {
     } else if (value === "logout") {
       await api("/api/v1/auth/logout", { method: "POST" });
       clearSession();
-      router.replace("/login");
+      // signed_out keeps the login page from signing straight back in inside the WeCom client.
+      router.replace({ path: "/login", query: { signed_out: "1" } });
     }
   } catch (error) {
     MessagePlugin.error(error.message);

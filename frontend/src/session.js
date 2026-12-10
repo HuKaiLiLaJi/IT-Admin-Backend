@@ -1,8 +1,26 @@
 import { reactive } from "vue";
 import { MessagePlugin } from "tdesign-vue-next";
 
-// Authentication stays in page memory only; a reload requires signing in again.
+// The bearer token survives a reload of this tab (sessionStorage) and ends with the tab or on logout.
+const TOKEN_KEY = "it-admin-token";
 export const session = reactive({ token: null, user: null, systems: [] });
+
+export function setToken(token) {
+  session.token = token;
+  try {
+    sessionStorage.setItem(TOKEN_KEY, token);
+  } catch {
+    // Storage can be unavailable (private modes); the session then lasts until reload.
+  }
+}
+
+export function storedToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
 
 // The intake form keeps its draft while the page stays signed in, and is discarded on logout.
 export const intake = reactive({ conversation: null, previousTicket: null, uploadedIds: [], files: [], form: emptyIntake() });
@@ -23,6 +41,11 @@ export const isStaff = () => ["dispatcher", "handler", "manager"].some(hasRole);
 
 export function clearSession() {
   Object.assign(session, { token: null, user: null, systems: [] });
+  try {
+    sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Nothing stored.
+  }
   resetIntake();
   tabs.portal = [];
   tabs.workspace = [];

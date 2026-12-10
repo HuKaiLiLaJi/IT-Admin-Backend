@@ -149,6 +149,8 @@ class SLATests(TicketHTTPTestCase):
             connection.execute('ALTER TABLE tickets DROP COLUMN urgency')
             for table in ('ticket_evaluations', 'evaluation_history'):
                 connection.execute(f'ALTER TABLE {table} DROP COLUMN stars')
+            connection.execute('DROP TABLE login_tickets')
+            connection.execute('DROP TABLE wecom_identities')
             connection.execute('PRAGMA user_version = 8')
         with self.assertRaises(sqlite3.OperationalError):
             initialize_database(self.path)

@@ -19,3 +19,6 @@ frontend/node_modules/
 
 # Legacy-system screenshots and style captures contain personal data and third-party CSS; keep them local
 网页截图/
+
+# Contains WeCom app credentials; keep local
+给Claude的回复.txt

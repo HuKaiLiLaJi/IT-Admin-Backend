@@ -456,6 +456,7 @@ a { color: inherit; text-decoration: none; }
 .login-subtitle { color: var(--text-3); margin: 0 0 16px; font-size: 13px; }
 .login-form { padding-top: 20px; }
 .login-hint { margin-top: 12px; }
+.login-divider { margin: 20px 0 4px; color: #86909c; font-size: 13px; }
 .login-footer { margin-top: 24px; color: rgba(255, 255, 255, .75); font-size: 12px; }
 
 /* Narrower desktops */

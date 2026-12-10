@@ -132,16 +132,26 @@ class IAMClient:
 
 
 def save_profile(connection: sqlite3.Connection, profile: EmployeeProfile, *, user_id: str | None = None,
-                 password: str | None = None) -> str:
+                 password: str | None = None, attach_to: str | None = None) -> str:
     """Caller owns the write transaction. Existing identities are never merged by name.
 
     New accounts created without a password cannot use password login (empty hash never matches).
+    attach_to links a not-yet-mapped IAM person to an existing account that has no IAM link,
+    such as one first created from a WeCom sign-in.
     """
     mapping = connection.execute("SELECT * FROM iam_profiles WHERE iam_user_id = ?", (profile.iam_user_id,)).fetchone()
     if user_id is not None and (mapping is None or mapping["user_id"] != user_id):
         raise IAMError("iam_identity_conflict", "IAM 人员身份与已有账号绑定不一致", 409)
+    if attach_to is not None and (
+        (mapping is not None and mapping["user_id"] != attach_to)
+        or (mapping is None and connection.execute(
+            "SELECT 1 FROM iam_profiles WHERE user_id = ?", (attach_to,)).fetchone() is not None)
+    ):
+        raise IAMError("iam_identity_conflict", "IAM 人员身份与已有账号绑定不一致", 409)
     if mapping is not None:
         user_id = mapping["user_id"]
+    elif attach_to is not None:
+        user_id = attach_to
     else:
         user_id = f"iam-{uuid4()}"
         salt = secrets.token_bytes(16) if password else b""

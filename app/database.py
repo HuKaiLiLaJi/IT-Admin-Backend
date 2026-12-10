@@ -6,7 +6,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "backend.sqlite3"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA = (
     """CREATE TABLE users (
@@ -197,6 +197,23 @@ IAM_SCHEMA = (
 )
 
 
+WECOM_SCHEMA = (
+    # WeCom userid -> local account. Accounts created from WeCom alone have no iam_profiles row yet.
+    """CREATE TABLE wecom_identities (
+        wecom_user_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
+        created_at INTEGER NOT NULL
+    )""",
+    # Single-use, short-lived hand-off from the WeCom callback redirect to the page, so the
+    # bearer token never travels in a URL.
+    """CREATE TABLE login_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        expires_at INTEGER NOT NULL
+    )""",
+)
+
+
 def database_path() -> Path:
     configured = Path(os.environ.get("IT_ADMIN_DATABASE", DEFAULT_DATABASE_PATH))
     if not configured.is_absolute():
@@ -276,3 +293,7 @@ def initialize_database(path: Path) -> None:
                 connection.execute(f"""UPDATE {table} SET stars = CASE rating
                     WHEN 'good' THEN 5 WHEN 'neutral' THEN 3 ELSE 1 END""")
             connection.execute("PRAGMA user_version = 10")
+        if version < 11:
+            for statement in WECOM_SCHEMA:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 11")

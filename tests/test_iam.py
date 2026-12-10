@@ -185,6 +185,8 @@ class IAMTests(HTTPTestCase):
             destination.execute("DROP TABLE ticket_sla")
             for table in ('ticket_evaluations', 'evaluation_history'):
                 destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
+            destination.execute("DROP TABLE login_tickets")
+            destination.execute("DROP TABLE wecom_identities")
             destination.execute("PRAGMA user_version = 6")
         broken = Path(self.directory.name) / "broken.sqlite3"
         with connect(legacy) as source, connect(broken) as destination, destination:

@@ -105,6 +105,8 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute("UPDATE ticket_evaluations SET rating = 'neutral', reason = '一般'")
             destination.execute("INSERT INTO evaluation_history (ticket_id, rating, reason, source, actor_id, ticket_version, created_at)"
                                 " SELECT ticket_id, 'bad', '差', source, actor_id, 99, 1 FROM ticket_evaluations")
+            destination.execute('DROP TABLE login_tickets')
+            destination.execute('DROP TABLE wecom_identities')
             destination.execute('PRAGMA user_version = 9')
         initialize_database(legacy)
         with connect(legacy) as connection:
@@ -250,6 +252,8 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute('ALTER TABLE tickets DROP COLUMN priority')
             destination.execute('ALTER TABLE tickets DROP COLUMN urgency')
             destination.execute('DROP TABLE ticket_sla')
+            destination.execute('DROP TABLE login_tickets')
+            destination.execute('DROP TABLE wecom_identities')
             destination.execute('PRAGMA user_version = 4')
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:

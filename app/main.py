@@ -1,3 +1,4 @@
+import html
 import logging
 import os
 import secrets
@@ -10,7 +11,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,12 +26,17 @@ from app.tickets import router as tickets_router
 from app.iam import IAMClient, IAMError, profile_status, refresh_profile, save_profile
 from app.employee_test_api import router as employee_test_router
 from app.sla import load_policy
+from app.wecom import WeComClient, WeComError, find_account, iam_linked, link_account
 
 
 logger = logging.getLogger(__name__)
 TEST_USERNAMES = tuple(user[0] for user in USERS)
 # SQLITE_READONLY, SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN.
 TRANSIENT_SQLITE_ERRORS = {5, 6, 8, 10, 13, 14}
+WECOM_STATE_COOKIE = "wecom_login_state"
+WECOM_COOKIE_PATH = "/api/v1/auth/wecom"
+WECOM_STATE_SECONDS = 600
+LOGIN_TICKET_SECONDS = 60
 
 
 class LoginRequest(BaseModel):
@@ -38,6 +44,32 @@ class LoginRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=64)
     password: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+class TicketExchangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ticket: str = Field(min_length=20, max_length=128)
+
+
+def seed_identity(user) -> bool:
+    return user["username"] in TEST_USERNAMES and user["id"] == f"test-{user['username']}"
+
+
+def wecom_page(status: int, title: str, message: str) -> HTMLResponse:
+    """Plain page for the browser-navigated WeCom steps; the retry link stops automatic sign-in."""
+    body = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{html.escape(title)}</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f5f7fa;color:#1f2329;display:flex;
+min-height:100vh;align-items:center;justify-content:center;margin:0}}main{{background:#fff;padding:32px 36px;
+border-radius:8px;max-width:420px;box-shadow:0 2px 12px rgba(0,0,0,.08)}}h1{{font-size:20px;margin:0 0 12px}}
+p{{line-height:1.6;color:#4e5969}}a{{color:#0052d9}}</style></head><body><main>
+<h1>{status} · {html.escape(title)}</h1><p>{html.escape(message)}</p>
+<p><a href="/#/login?wecom=failed">返回登录页</a></p></main></body></html>"""
+    response = HTMLResponse(body, status_code=status)
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+    response.delete_cookie(WECOM_STATE_COOKIE, path=WECOM_COOKIE_PATH)
+    return response
 
 
 def create_app(path: Path | None = None) -> FastAPI:
@@ -54,6 +86,9 @@ def create_app(path: Path | None = None) -> FastAPI:
     application.state.iam_client = IAMClient.from_environment()
     application.state.iam_passwordless = os.environ.get("IT_ADMIN_IAM_PASSWORDLESS") == "1"
     application.state.employee_test_api = os.environ.get("IT_ADMIN_TEST_EMPLOYEE_API") == "1"
+    # Seed test accounts stay on unless a deployment turns them off explicitly.
+    application.state.test_accounts = os.environ.get("IT_ADMIN_TEST_ACCOUNTS", "1") != "0"
+    application.state.wecom_client = WeComClient.from_environment()
     application.include_router(tickets_router)
     application.include_router(employee_test_router)
     static_directory = Path(__file__).with_name("static")
@@ -111,6 +146,12 @@ def create_app(path: Path | None = None) -> FastAPI:
             "code": "internal_error", "message": "服务内部错误，请联系管理员",
         }})
 
+    @application.exception_handler(WeComError)
+    async def wecom_error(request: Request, error: WeComError):
+        return JSONResponse(status_code=error.status, content={"detail": {
+            "code": error.code, "message": error.message,
+        }})
+
     @application.exception_handler(IAMError)
     async def iam_error(request: Request, error: IAMError):
         return JSONResponse(status_code=error.status, content={"detail": {
@@ -124,6 +165,8 @@ def create_app(path: Path | None = None) -> FastAPI:
 
     @application.get("/api/v1/auth/test-accounts")
     def test_accounts(connection: Database):
+        if not application.state.test_accounts:
+            return {"items": []}
         placeholders = ', '.join('?' for _ in TEST_USERNAMES)
         rows = connection.execute(
             f"""SELECT username, display_name FROM users
@@ -134,36 +177,11 @@ def create_app(path: Path | None = None) -> FastAPI:
 
     @application.get("/api/v1/auth/login-options")
     def login_options():
-        return {"employee_passwordless": application.state.iam_passwordless}
+        return {"employee_passwordless": application.state.iam_passwordless,
+                "test_accounts": application.state.test_accounts,
+                "wecom": application.state.wecom_client is not None}
 
-    @application.post("/api/v1/auth/login")
-    def login(body: LoginRequest, connection: Database):
-        user = connection.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
-        if body.password is None and user is None and application.state.iam_passwordless:
-            client = application.state.iam_client
-            if client is None:
-                raise IAMError("iam_not_configured", "当前服务尚未配置 IAM 连接", 503)
-            profile = client.lookup(username=body.username)
-            try:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    user_id = save_profile(connection, profile)
-            except sqlite3.IntegrityError:
-                raise IAMError("iam_identity_conflict", "工号与已有账号冲突，请联系管理员核实", 409) from None
-            user = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        if body.password is None:
-            seed_identity = user is not None and body.username in TEST_USERNAMES and user["id"] == f"test-{body.username}"
-            iam_identity = user is not None and application.state.iam_passwordless and connection.execute(
-                "SELECT 1 FROM iam_profiles WHERE user_id = ? AND employee_number = ?",
-                (user["id"], body.username),
-            ).fetchone() is not None
-            matches = seed_identity or iam_identity
-        else:
-            salt = user["password_salt"] if user is not None else bytes(16)
-            expected = user["password_hash"] if user is not None else bytes(32)
-            matches = secrets.compare_digest(password_key(body.password, salt), expected)
-        if not matches or user is None or not user["active"]:
-            raise unauthorized()
+    def complete_login(connection: sqlite3.Connection, user) -> dict:
         profile_warning = None
         linked = profile_status(connection, user["id"], application.state.iam_client is not None)
         if linked and linked["stale"] and application.state.iam_client is not None:
@@ -181,6 +199,112 @@ def create_app(path: Path | None = None) -> FastAPI:
             )
         return {"access_token": token, "token_type": "bearer", "expires_in": SESSION_SECONDS,
                 "profile_warning": profile_warning}
+
+    @application.post("/api/v1/auth/login")
+    def login(body: LoginRequest, connection: Database):
+        user = connection.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
+        if body.password is None and user is None and application.state.iam_passwordless:
+            client = application.state.iam_client
+            if client is None:
+                raise IAMError("iam_not_configured", "当前服务尚未配置 IAM 连接", 503)
+            profile = client.lookup(username=body.username)
+            try:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    user_id = save_profile(connection, profile)
+            except sqlite3.IntegrityError:
+                raise IAMError("iam_identity_conflict", "工号与已有账号冲突，请联系管理员核实", 409) from None
+            user = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is not None and seed_identity(user) and not application.state.test_accounts:
+            raise unauthorized()
+        if body.password is None:
+            seed = user is not None and seed_identity(user)
+            iam_identity = user is not None and application.state.iam_passwordless and connection.execute(
+                "SELECT 1 FROM iam_profiles WHERE user_id = ? AND employee_number = ?",
+                (user["id"], body.username),
+            ).fetchone() is not None
+            matches = seed or iam_identity
+        else:
+            salt = user["password_salt"] if user is not None else bytes(16)
+            expected = user["password_hash"] if user is not None else bytes(32)
+            matches = secrets.compare_digest(password_key(body.password, salt), expected)
+        if not matches or user is None or not user["active"]:
+            raise unauthorized()
+        return complete_login(connection, user)
+
+    @application.get("/api/v1/auth/wecom/start", include_in_schema=False)
+    def wecom_start(request: Request, mode: str = "auto"):
+        client = application.state.wecom_client
+        if client is None:
+            return wecom_page(404, "未启用企业微信登录", "当前服务没有配置企业微信登录。")
+        qr = mode == "qr" or (mode != "oauth" and "wxwork" not in request.headers.get("user-agent", "").lower())
+        state = secrets.token_urlsafe(24)
+        response = RedirectResponse(client.authorize_url(state, qr), status_code=302)
+        # The state is bound to this browser, so a callback started elsewhere cannot sign it in.
+        response.set_cookie(WECOM_STATE_COOKIE, state, max_age=WECOM_STATE_SECONDS, path=WECOM_COOKIE_PATH,
+                            httponly=True, samesite="lax", secure=client.cookie_secure)
+        return response
+
+    @application.get("/api/v1/auth/wecom/callback", include_in_schema=False)
+    def wecom_callback(request: Request, connection: Database, code: str = "", state: str = ""):
+        client = application.state.wecom_client
+        if client is None:
+            return wecom_page(404, "未启用企业微信登录", "当前服务没有配置企业微信登录。")
+        expected = request.cookies.get(WECOM_STATE_COOKIE, "")
+        if not code or len(code) > 512 or not state or not expected or not secrets.compare_digest(state, expected):
+            return wecom_page(400, "登录请求已失效", "请返回登录页重新发起企业微信登录。")
+        try:
+            wecom_user_id = client.user_id(code)
+        except WeComError as error:
+            return wecom_page(error.status, "企业微信暂时不可用", error.message)
+        if wecom_user_id is None:
+            return wecom_page(404, "未识别企业微信身份", "企业微信未确认你是本企业成员，或你不在本应用的可见范围内。")
+        # External lookups happen before the write lock; the transaction re-checks the binding.
+        account = find_account(connection, wecom_user_id)
+        linked = account is not None and iam_linked(connection, account["id"])
+        profile = None
+        if not linked and application.state.iam_client is not None:
+            try:
+                profile = application.state.iam_client.lookup(qywx_id=wecom_user_id)
+            except IAMError:
+                profile = None
+        display_name = client.display_name(wecom_user_id) if not linked and profile is None else None
+        try:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                user_id = link_account(connection, wecom_user_id, profile=profile, display_name=display_name)
+        except (IAMError, sqlite3.IntegrityError):
+            return wecom_page(409, "账号绑定冲突", "该企业微信身份与已有账号的绑定不一致，请联系管理员核实。")
+        user = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is None or not user["active"]:
+            return wecom_page(404, "无法登录", "该账号已停用，请联系管理员。")
+        ticket = secrets.token_urlsafe(32)
+        now = int(time.time())
+        with connection:
+            connection.execute("DELETE FROM login_tickets WHERE expires_at <= ?", (now,))
+            connection.execute("INSERT INTO login_tickets (ticket_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                               (session_key(ticket), user_id, now + LOGIN_TICKET_SECONDS))
+        # The ticket rides in the fragment, which browsers never send to servers or in Referer headers.
+        response = RedirectResponse(f"/#/login?wecom_ticket={ticket}", status_code=303)
+        response.delete_cookie(WECOM_STATE_COOKIE, path=WECOM_COOKIE_PATH)
+        return response
+
+    @application.post("/api/v1/auth/wecom/exchange")
+    def wecom_exchange(body: TicketExchangeRequest, connection: Database):
+        now = int(time.time())
+        key = session_key(body.ticket)
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT user_id FROM login_tickets WHERE ticket_hash = ? AND expires_at > ?", (key, now),
+            ).fetchone()
+            connection.execute("DELETE FROM login_tickets WHERE ticket_hash = ? OR expires_at <= ?", (key, now))
+        user = row and connection.execute(
+            "SELECT * FROM users WHERE id = ? AND active = 1", (row["user_id"],),
+        ).fetchone()
+        if not user:
+            raise unauthorized()
+        return complete_login(connection, user)
 
     @application.post("/api/v1/auth/logout", status_code=204)
     def logout(
