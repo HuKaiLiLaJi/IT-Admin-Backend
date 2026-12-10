@@ -43,6 +43,8 @@ class LauncherTests(unittest.TestCase):
                 opened.assert_called_once()
                 self.assertEqual(browser_errors, [])
                 self.assertTrue(path.is_file())
+                # The one-click local start keeps the seed accounts that deployments leave off.
+                self.assertEqual(os.environ.get('IT_ADMIN_TEST_ACCOUNTS'), '1')
 
     def test_occupied_port_returns_failure_without_opening_browser(self):
         with socket.socket() as listener:

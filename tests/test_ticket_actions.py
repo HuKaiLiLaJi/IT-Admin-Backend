@@ -293,3 +293,17 @@ class SubmitterAssignmentAndReturnTests(TicketHTTPTestCase):
         self.assertEqual(status, 200)
         status, body, _ = self.act(ticket, "returns", self.handler, reason="退回")
         self.assertEqual((status, body["detail"]["code"]), (409, "cancellation_pending"))
+
+    def test_returned_ticket_can_be_cancelled_directly(self):
+        # After a return nobody holds the ticket, so the approval path has no approver.
+        status, ticket, _ = self.create(assignee_id="test-handler")
+        status, ticket, _ = self.act(ticket, "accept", self.handler)
+        self.assertEqual((status, ticket["cancellation_requires_approval"]), (200, 1))
+        status, ticket, _ = self.act(ticket, "returns", self.handler, reason="非本人负责")
+        self.assertEqual((status, ticket["status"], ticket["cancellation_requires_approval"]),
+                         (200, "pending_assignment", 0))
+        status, body, _ = self.act(ticket, "cancellation-requests", self.submitter, reason="不需要了")
+        self.assertEqual((status, body["detail"]["code"]), (409, "invalid_ticket_state"))
+        status, cancelled, _ = self.act(ticket, "cancel", self.submitter, reason="不需要了")
+        self.assertEqual((status, cancelled["status"], cancelled["cancellation_requires_approval"]),
+                         (200, "cancelled", 0))

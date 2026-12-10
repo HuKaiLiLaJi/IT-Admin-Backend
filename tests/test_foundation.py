@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import sqlite3
 import tempfile
@@ -6,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -42,6 +44,8 @@ class HTTPTestCase(unittest.TestCase):
         self.listener.bind(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
         self.app = create_app(self.path)
+        # Most suites sign in with the seed accounts, which deployments enable explicitly.
+        self.app.state.test_accounts = True
         self.server = uvicorn.Server(uvicorn.Config(self.app, log_level="error"))
         self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [self.listener]}, daemon=True)
         self.addCleanup(self.stop_server)
@@ -96,6 +100,12 @@ class FoundationTests(HTTPTestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+
+    def test_seed_accounts_need_explicit_switch(self):
+        for value, enabled in ((None, False), ("0", False), ("", False), ("1", True)):
+            env = {} if value is None else {"IT_ADMIN_TEST_ACCOUNTS": value}
+            with patch.dict(os.environ, env, clear=True):
+                self.assertIs(create_app(self.path).state.test_accounts, enabled)
 
     def test_login_identity_logout_and_token_storage(self):
         token = self.login()

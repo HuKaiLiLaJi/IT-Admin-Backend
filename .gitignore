@@ -22,3 +22,8 @@ frontend/node_modules/
 
 # Contains WeCom app credentials; keep local
 给Claude的回复.txt
+
+# Legacy ticket exports hold real names and some plaintext credentials; the repository is public
+docs/references/*.xlsx
+docs/references/*.xls
+docs/references/*.csv

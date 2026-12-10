@@ -197,7 +197,8 @@ def action_needed(user: Principal) -> tuple[str, list[str]]:
 TICKET_SELECT = """SELECT t.*, t.id AS ticket_id, s.name AS system,
                    p.employee_number AS engineer_employee_no, c.previous_ticket_id,
                    su.display_name AS submitter_name, au.display_name AS assignee_name, g.name AS group_name,
-                   EXISTS (
+                   -- A returned ticket has no handler to approve, so its submitter cancels directly.
+                   t.assignee_id IS NOT NULL AND EXISTS (
                        SELECT 1 FROM ticket_history h WHERE h.ticket_id = t.id
                        AND h.to_status IN ('in_progress', 'awaiting_confirmation')
                    ) AS cancellation_requires_approval FROM tickets t

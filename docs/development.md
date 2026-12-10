@@ -1,5 +1,15 @@
 # 开发与验证状态
 
+## 2026-12-10 审视后修复：资料忽略、测试账号默认关闭、退回单撤销
+
+用户在项目审视后要求“先修前三条缺陷”，本地完成，未部署。
+
+- `.gitignore` 增加 `docs/references/*.xlsx`、`*.xls`、`*.csv`。用户放入的两份老系统导出与 `data/history-source/` 中原件内容相同，含真实姓名和部分明文凭证，仓库公开，仅忽略不删除。已跟踪的 PRD docx 不受影响。
+- IT_ADMIN_TEST_ACCOUNTS 改为显式开启：只有值为 `1` 时启用预置测试账号，未设置、`0` 或其他值均停用。app/launcher.py 一键本地启动 setdefault 为 `1`，本地体验不变。测试基类在建应用后显式启用测试账号。
+- 修复退回后无法撤销：工单接过单后被退回到待分派时，原逻辑直接撤销返回 cancellation_approval_required，申请撤销又因状态不在待接单／处理中／待确认而返回 invalid_ticket_state，且此时没有处理人可审批。计算字段 cancellation_requires_approval 增加“当前有处理人”条件，退回后的待分派工单由提单人直接撤销；重新分派后恢复为申请审批。前端按该字段显示入口，无需改动。
+- 验证：Linux 临时环境（Python 3.13.5，按 requirements.txt 安装依赖）修改前基线 124 项通过；新增默认开关、一键启动开关和退回后撤销 3 处检查，其中退回后撤销用例在原代码上失败、修复后通过；全量 126 项通过。
+- 部署注意：云端 systemd 未设置 IT_ADMIN_TEST_ACCOUNTS。发布本版本时，如仍需测试账号，须先加 drop-in 设置 `IT_ADMIN_TEST_ACCOUNTS=1`，否则测试账号随发布关闭。
+
 ## 2026-12-10 企业微信网页登录
 
 按 N52 实施，本地完成，未部署。
@@ -7,7 +17,7 @@
 - 后端：
   - 新增 app/wecom.py：配置读取（IT_ADMIN_WECOM_CONFIG，JSON）；access_token 缓存，提前 5 分钟续期，令牌失效时自动重取一次；用 code 换 userid；按需读取姓名；生成网页授权和扫码登录地址；账号对应规则。
   - 区分错误类型：-1、限流、60020、令牌和凭证类错误码归为服务异常（503）；其余错误码以及只返回 OpenId 的情况，归为身份未确认（404）。
-  - app/main.py 新增 wecom/start、wecom/callback、wecom/exchange 三个接口；把登录收尾逻辑抽成 complete_login，供原登录接口和企微票据兑换共用；login-options 新增 test_accounts 和 wecom 两个字段；新增 IT_ADMIN_TEST_ACCOUNTS 开关（默认启用，设为 0 时测试账号列表为空、免密和密码登录均拒绝）。
+  - app/main.py 新增 wecom/start、wecom/callback、wecom/exchange 三个接口；把登录收尾逻辑抽成 complete_login，供原登录接口和企微票据兑换共用；login-options 新增 test_accounts 和 wecom 两个字段；新增 IT_ADMIN_TEST_ACCOUNTS 开关（当时默认启用，设为 0 时测试账号列表为空、免密和密码登录均拒绝；2026-12-10 审视后改为须设为 1 才启用，见文首）。
   - state 不入库，用 HttpOnly、SameSite=Lax 的 Cookie 绑定到发起登录的浏览器；回调时比对，比对后清除 Cookie。
   - 回调在写锁外先完成企微和 IAM 查询，写锁内重新核对绑定关系后再建号，防止并发重复建号。
 - 数据库：schema v11 新增 wecom_identities（企微 userid 与账号一一对应）和 login_tickets（只存票据哈希，60 秒有效，单次使用）。save_profile 新增 attach_to 参数，把 IAM 人员挂到尚未关联 IAM 的企微账号上；在已有账号上补全资料时用 SAVEPOINT 包裹，补全失败不影响登录。
@@ -72,7 +82,7 @@
 
 - 写操作仍在 `BEGIN IMMEDIATE` 内完成鉴权与 `check_action` 版本比对，`save_action`／`save_evaluation` 不再做第二次 `WHERE version = ?` 与 rowcount 检查。
 - 删除写锁内重新解析员工身份、登录插入会话前重读并比对账号与密码哈希、IAM 刷新时重查账号停用与会话、上传附件读完请求体后第二次鉴权。上传仍在读请求体前鉴权。
-- `cancellation_requires_approval` 只看历史是否进入过处理中／待确认。
+- `cancellation_requires_approval` 只看历史是否进入过处理中／待确认（2026-12-10 增加“当前有处理人”条件，见文首）。
 - IAM 客户端只保留无结果、结果不唯一和必要字段缺失三类响应错误，删除构造参数与响应字段的类型、长度、状态、标识回比对校验。
 - `save_profile` 无密码时写入空 salt／hash。
 - Cache-Control：`/static/assets/` 成功响应 `public, max-age=31536000, immutable`；`/` 与其他 `/static/` 为 `no-cache`；其余为 `no-store`。

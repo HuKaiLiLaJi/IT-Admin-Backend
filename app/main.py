@@ -86,8 +86,8 @@ def create_app(path: Path | None = None) -> FastAPI:
     application.state.iam_client = IAMClient.from_environment()
     application.state.iam_passwordless = os.environ.get("IT_ADMIN_IAM_PASSWORDLESS") == "1"
     application.state.employee_test_api = os.environ.get("IT_ADMIN_TEST_EMPLOYEE_API") == "1"
-    # Seed test accounts stay on unless a deployment turns them off explicitly.
-    application.state.test_accounts = os.environ.get("IT_ADMIN_TEST_ACCOUNTS", "1") != "0"
+    # Seed test accounts sign in without a password, so a deployment must turn them on explicitly.
+    application.state.test_accounts = os.environ.get("IT_ADMIN_TEST_ACCOUNTS") == "1"
     application.state.wecom_client = WeComClient.from_environment()
     application.include_router(tickets_router)
     application.include_router(employee_test_router)
