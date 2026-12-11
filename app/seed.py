@@ -10,7 +10,7 @@ from app.database import connect, database_path, initialize_database
 
 TEST_PASSWORD = "LocalTest-2026!"
 ROLES = (
-    ("submitter", "提交人"), ("dispatcher", "分派人员"), ("handler", "处理人"),
+    ("submitter", "提交人"), ("handler", "处理人"),
     ("manager", "管理者／测试主管"), ("config_admin", "配置管理员"),
 )
 GROUPS = (("test-it", "测试 IT 组"), ("test-admin", "测试行政组"))
@@ -30,12 +30,15 @@ FORM_SYSTEMS = (
 USERS = (
     ("submitter", "测试提交人", "submitter", None),
     ("submitter_other", "另一测试提交人", "submitter", None),
-    ("dispatcher", "测试分派人员", "dispatcher", "test-it"),
-    ("dispatcher_admin", "测试行政分派人员", "dispatcher", "test-admin"),
     ("handler", "测试 IT 处理人", "handler", "test-it"),
     ("handler_backup", "测试 IT 备用处理人", "handler", "test-it"),
     ("handler_other", "测试行政处理人", "handler", "test-admin"),
+    # Stand-ins until the real engineer list arrives; automatic dispatch chooses among the group's handlers.
+    ("engineer_a", "占位工程师甲", "handler", "test-it"),
+    ("engineer_b", "占位工程师乙", "handler", "test-it"),
+    ("engineer_c", "占位工程师丙", "handler", "test-it"),
     ("supervisor", "测试主管", "manager", "test-it"),
+    ("supervisor_admin", "测试行政主管", "manager", "test-admin"),
     ("config_admin", "测试配置管理员", "config_admin", "test-it"),
 )
 

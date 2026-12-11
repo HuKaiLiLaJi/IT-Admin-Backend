@@ -18,13 +18,13 @@ class EvaluationTests(TicketHTTPTestCase):
     def setUp(self):
         super().setUp()
         self.submitter = self.login()
-        self.dispatcher = self.login('dispatcher')
+        self.manager = self.login('supervisor')
         self.handler = self.login('handler')
 
     def closed_ticket(self):
         ticket = self.ticket(self.submitter)
         for action, token, fields in (
-            ('assignments', self.dispatcher, {'assignee_id': 'test-handler'}),
+            ('assignments', self.manager, {'assignee_id': 'test-handler'}),
             ('accept', self.handler, {}),
             ('results', self.handler, {'result': '已处理'}),
             ('confirmations', self.submitter, {'result_round': 1, 'outcome': 'resolved'}),
@@ -107,6 +107,9 @@ class EvaluationTests(TicketHTTPTestCase):
                                 " SELECT ticket_id, 'bad', '差', source, actor_id, 99, 1 FROM ticket_evaluations")
             destination.execute('DROP TABLE login_tickets')
             destination.execute('DROP TABLE wecom_identities')
+            destination.execute('DROP TABLE notifications')
+            destination.execute('DROP TABLE ai_dispatches')
+            destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 9')
         initialize_database(legacy)
         with connect(legacy) as connection:
@@ -209,7 +212,7 @@ class EvaluationTests(TicketHTTPTestCase):
         manager = self.login('supervisor')
         path = '/api/v1/evaluation-statistics'
         self.assertEqual(self.request(path)[0], 401)
-        for token in (self.submitter, self.handler, self.dispatcher, self.login('config_admin')):
+        for token in (self.submitter, self.handler, self.login('handler_other'), self.login('config_admin')):
             self.assertEqual(self.request(path, token=token)[0], 403)
         self.assertIsNone(self.request(path, token=manager)[1]['participation_rate'])
         self.assertEqual(self.request(path + '?group_id=test-admin', token=manager)[0], 403)
@@ -254,6 +257,9 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE ticket_sla')
             destination.execute('DROP TABLE login_tickets')
             destination.execute('DROP TABLE wecom_identities')
+            destination.execute('DROP TABLE notifications')
+            destination.execute('DROP TABLE ai_dispatches')
+            destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 4')
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:

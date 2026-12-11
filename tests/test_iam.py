@@ -187,6 +187,9 @@ class IAMTests(HTTPTestCase):
                 destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute("DROP TABLE login_tickets")
             destination.execute("DROP TABLE wecom_identities")
+            destination.execute("DROP TABLE notifications")
+            destination.execute("DROP TABLE ai_dispatches")
+            destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute("PRAGMA user_version = 6")
         broken = Path(self.directory.name) / "broken.sqlite3"
         with connect(legacy) as source, connect(broken) as destination, destination:
@@ -200,7 +203,7 @@ class IAMTests(HTTPTestCase):
         initialize_database(legacy)
         with connect(legacy) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 9)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE id != 'system'").fetchone()[0], 11)
 
     def test_config_requires_endpoint_and_keeps_credentials_out_of_errors(self):
         config = Path(self.directory.name) / 'iam-config.md'

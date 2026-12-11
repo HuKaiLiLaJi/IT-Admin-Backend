@@ -46,6 +46,8 @@ class HTTPTestCase(unittest.TestCase):
         self.app = create_app(self.path)
         # Most suites sign in with the seed accounts, which deployments enable explicitly.
         self.app.state.test_accounts = True
+        # Background jobs are driven explicitly by the tests that cover them.
+        self.app.state.background_jobs = False
         self.server = uvicorn.Server(uvicorn.Config(self.app, log_level="error"))
         self.thread = threading.Thread(target=self.server.run, kwargs={"sockets": [self.listener]}, daemon=True)
         self.addCleanup(self.stop_server)
@@ -97,7 +99,8 @@ class FoundationTests(HTTPTestCase):
         initialize_database(empty_path)
         initialize_database(empty_path)
         with connect(empty_path) as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 0)
+            # Only the system account (schema v12) exists; nobody can sign in as it.
+            self.assertEqual([tuple(row) for row in connection.execute("SELECT id, active FROM users")], [("system", 0)])
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
 
@@ -123,7 +126,7 @@ class FoundationTests(HTTPTestCase):
 
     def test_unauthenticated_bad_credentials_and_impersonation(self):
         for path in ("/api/v1/me", "/api/v1/service-systems", "/api/v1/support-groups", "/api/v1/support-groups/test-it"):
-            status, _, headers = self.request(path, headers={"X-User-Id": "test-dispatcher", "X-Role": "dispatcher"})
+            status, _, headers = self.request(path, headers={"X-User-Id": "test-supervisor", "X-Role": "manager"})
             self.assertEqual(status, 401)
             self.assertEqual(headers["WWW-Authenticate"], "Bearer")
         for username in ("submitter", "missing", "' OR 1=1 --"):
@@ -132,7 +135,7 @@ class FoundationTests(HTTPTestCase):
             )[0], 401)
         self.assertEqual(self.request("/api/v1/me", token="forged")[0], 401)
         token = self.login()
-        status, body, _ = self.request("/api/v1/me?user_id=test-dispatcher&role=dispatcher", token=token)
+        status, body, _ = self.request("/api/v1/me?user_id=test-supervisor&role=manager", token=token)
         self.assertEqual((status, body["id"]), (200, "test-submitter"))
         self.assertEqual(self.request("/api/v1/support-groups", token=token)[0], 403)
 
@@ -147,35 +150,35 @@ class FoundationTests(HTTPTestCase):
         self.assertNotIn(body["password"], json.dumps(error))
 
     def test_role_and_group_scope_enforcement(self):
-        token = self.login("dispatcher")
+        token = self.login("supervisor")
         status, identity, _ = self.request("/api/v1/me", token=token)
         self.assertEqual(status, 200)
-        self.assertEqual(identity["roles"], ["dispatcher", "submitter"])
-        self.assertEqual(identity["group_scopes"], {"dispatcher": ["test-it"]})
+        self.assertEqual(identity["roles"], ["manager", "submitter"])
+        self.assertEqual(identity["group_scopes"], {"manager": ["test-it"]})
         status, body, _ = self.request("/api/v1/support-groups", token=token)
         self.assertEqual(status, 200)
         self.assertEqual([group["id"] for group in body["items"]], ["test-it"])
         self.assertEqual(self.request("/api/v1/support-groups/test-it", token=token)[0], 200)
         self.assertEqual(self.request("/api/v1/support-groups/test-admin", token=token)[0], 403)
         self.assertEqual(self.request("/api/v1/support-groups/missing", token=token)[0], 403)
-        for username in ("handler", "handler_other", "supervisor", "config_admin"):
+        for username in ("handler", "handler_other", "config_admin"):
             other_token = self.login(username)
             self.assertEqual(self.request("/api/v1/support-groups", token=other_token)[0], 403)
 
     def test_permission_and_active_changes_apply_to_existing_sessions(self):
-        token = self.login("dispatcher")
+        token = self.login("supervisor")
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher'")
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
         self.assertEqual(self.request("/api/v1/support-groups/test-it", token=token)[0], 403)
         self.assertEqual(self.request("/api/v1/support-groups", token=token)[1], {"items": []})
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-dispatcher' AND role = 'dispatcher'")
+            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-supervisor' AND role = 'manager'")
         self.assertEqual(self.request("/api/v1/support-groups", token=token)[0], 403)
         with connect(self.path) as connection, connection:
-            connection.execute("UPDATE users SET active = 0 WHERE username = 'dispatcher'")
+            connection.execute("UPDATE users SET active = 0 WHERE username = 'supervisor'")
         self.assertEqual(self.request("/api/v1/me", token=token)[0], 401)
         self.assertEqual(self.request(
-            "/api/v1/auth/login", "POST", {"username": "dispatcher", "password": TEST_PASSWORD},
+            "/api/v1/auth/login", "POST", {"username": "supervisor", "password": TEST_PASSWORD},
         )[0], 401)
 
     def test_expiry_and_logout_only_revoke_matching_session(self):
@@ -189,30 +192,30 @@ class FoundationTests(HTTPTestCase):
         self.assertEqual(self.request("/api/v1/me", token=second)[0], 401)
 
     def test_test_seed_is_atomic_and_non_destructive(self):
-        token = self.login("dispatcher")
+        token = self.login("supervisor")
         with connect(self.path) as connection, connection:
-            before = dict(connection.execute("SELECT * FROM users WHERE username = 'dispatcher'").fetchone())
-            connection.execute("UPDATE users SET display_name = '保留修改', active = 0 WHERE username = 'dispatcher'")
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher'")
+            before = dict(connection.execute("SELECT * FROM users WHERE username = 'supervisor'").fetchone())
+            connection.execute("UPDATE users SET display_name = '保留修改', active = 0 WHERE username = 'supervisor'")
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
             connection.execute("INSERT INTO support_groups (id, name) VALUES ('custom', '保留分组')")
         self.assertEqual(seed_test_data(self.path), 0)
         with connect(self.path) as connection:
-            user = connection.execute("SELECT * FROM users WHERE username = 'dispatcher'").fetchone()
+            user = connection.execute("SELECT * FROM users WHERE username = 'supervisor'").fetchone()
             self.assertEqual(user["password_hash"], before["password_hash"])
             self.assertEqual(user["display_name"], "保留修改")
             self.assertEqual(user["active"], 0)
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM user_group_scopes WHERE user_id = 'test-dispatcher'").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM user_group_scopes WHERE user_id = 'test-supervisor'").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM support_groups WHERE id = 'custom'").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM sessions WHERE token_hash = ?", (session_key(token),)).fetchone()[0], 1)
-        # An existing eight-account installation gains the administrative dispatcher.
+        # An existing installation gains a newly added seed account.
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher_admin'")
-            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-dispatcher_admin'")
-            connection.execute("DELETE FROM users WHERE id = 'test-dispatcher_admin'")
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor_admin'")
+            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-supervisor_admin'")
+            connection.execute("DELETE FROM users WHERE id = 'test-supervisor_admin'")
         self.assertEqual(seed_test_data(self.path), 1)
         self.assertEqual(seed_test_data(self.path), 0)
         with connect(self.path) as connection:
-            user = connection.execute("SELECT * FROM users WHERE username = 'dispatcher'").fetchone()
+            user = connection.execute("SELECT * FROM users WHERE username = 'supervisor'").fetchone()
             self.assertEqual(user["password_hash"], before["password_hash"])
             self.assertEqual(user["display_name"], "保留修改")
             self.assertEqual(user["active"], 0)
@@ -227,11 +230,11 @@ class FoundationTests(HTTPTestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             seed_test_data(conflict_path)
         with connect(conflict_path) as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE id != 'system'").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0], 0)
 
     def test_restart_preserves_sessions_and_configuration(self):
-        token = self.login("dispatcher")
+        token = self.login("supervisor")
         self.stop_server()
         self.start_server()
         self.assertEqual(self.request("/api/v1/me", token=token)[0], 200)
@@ -268,7 +271,7 @@ class FoundationTests(HTTPTestCase):
             initialize_database(self.path)
         with connect(self.path) as connection:
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION + 1)
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users").fetchone()[0], 9)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM users WHERE id != 'system'").fetchone()[0], 11)
 
 
 if __name__ == "__main__":

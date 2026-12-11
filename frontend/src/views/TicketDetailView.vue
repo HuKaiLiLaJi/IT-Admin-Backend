@@ -283,7 +283,7 @@ const rating = reactive({ stars: 5, reason: "" });
 const person = (userId) => (userId && (ticket.value?.people?.[userId] || (userId === session.user.id ? session.user.display_name : userId))) || "";
 const own = computed(() => hasRole("submitter") && ticket.value?.submitter_id === session.user.id);
 const isHandler = computed(() => hasRole("handler") && ticket.value?.assignee_id === session.user.id);
-const isDispatcher = computed(() => hasRole("dispatcher") && (session.user.group_scopes.dispatcher || []).includes(ticket.value?.group_id));
+const isManager = computed(() => isManagerOf(ticket.value));
 const pendingCancellation = computed(() => ticket.value?.cancellation_requests.find((item) => item.status === "pending"));
 const latestResult = computed(() => ticket.value?.results.at(-1));
 const replies = computed(() => ticket.value.history.filter((event) => ["supplement_added", "note_added"].includes(event.action) && event.note));
@@ -292,8 +292,13 @@ const canEvaluate = computed(() => own.value && ticket.value?.status === "closed
 async function load() {
   try {
     const detail = await api(ticketPath(id));
-    if (isDispatcherOf(detail) && ["pending_assignment", "pending_acceptance", "in_progress"].includes(detail.status)) {
-      candidates.value = (await api(`/api/v1/support-groups/${encodeURIComponent(detail.group_id)}/handlers`)).items;
+    if (["pending_assignment", "pending_acceptance", "in_progress"].includes(detail.status)) {
+      // The engineer holding the ticket may hand it to anyone; a manager picks within the group.
+      if (hasRole("handler") && detail.assignee_id === session.user.id) {
+        candidates.value = (await api("/api/v1/handlers")).items;
+      } else if (isManagerOf(detail)) {
+        candidates.value = (await api(`/api/v1/support-groups/${encodeURIComponent(detail.group_id)}/handlers`)).items;
+      }
     }
     ticket.value = detail;
     rating.stars = detail.evaluation?.stars || 5;
@@ -306,8 +311,8 @@ async function load() {
   }
 }
 
-function isDispatcherOf(detail) {
-  return hasRole("dispatcher") && (session.user.group_scopes.dispatcher || []).includes(detail.group_id);
+function isManagerOf(detail) {
+  return Boolean(detail) && hasRole("manager") && (session.user.group_scopes.manager || []).includes(detail.group_id);
 }
 
 async function loadSla() {
@@ -345,7 +350,8 @@ const railItems = computed(() => {
 
 const infoSections = computed(() => {
   const t = ticket.value;
-  const handler = [["当前处理人", t.assignee_name || (t.status === "pending_assignment" ? "待分派" : ""), "info"]];
+  const handler = [["当前处理人", t.assignee_name || (t.status === "pending_assignment" ? "待分派" : ""), "info"],
+    ...(t.auto_close_at ? [["自动关闭时间", timeText(t.auto_close_at)]] : [])];
   const submitter = [["提单人", person(t.submitter_id), props.mode === "portal" ? "info" : ""], ["提单人邮箱", t.email],
     ["提单人部门", t.department], ["提单人Base地", t.location]];
   if (props.mode === "portal") {
@@ -404,14 +410,15 @@ const handlerOptions = (excludeCurrent) => candidates.value
   .filter((user) => !excludeCurrent || user.id !== ticket.value.assignee_id).map((user) => [user.id, user.display_name]);
 
 function transfer() {
-  if (!isDispatcher.value) {
-    // Engineers hand the ticket back; the dispatcher then picks who takes it.
-    return action("return", "退回", RollbackIcon, "returns", [reason("退回原因")], {
-      message: "退回后单据回到新建（待分派），由本组分派人员重新分派。", confirm: "退回",
+  const options = handlerOptions(true);
+  const fields = [{ name: "assignee_id", label: "转交给", options }, reason("转交原因")];
+  if (isHandler.value) {
+    // As in the legacy portal, the engineer hands the ticket straight to a colleague.
+    return action("transfer", "转交", Share1Icon, "transfers", fields, {
+      message: "转交后单据回到新建（待接单），由对方开始处理。可转交给任意IT工程师。",
     });
   }
-  const options = handlerOptions(true);
-  return action("transfer", "转交", Share1Icon, "reassignments", [{ name: "assignee_id", label: "转交给", options }, reason("转交原因")], {
+  return action("transfer", "转交", Share1Icon, "reassignments", fields, {
     message: `当前处理人：${person(ticket.value.assignee_id)}。转交后单据回到新建状态，由新处理人开始处理。`,
   });
 }
@@ -419,17 +426,17 @@ function transfer() {
 const actions = computed(() => {
   const t = ticket.value;
   const list = [];
-  if (isDispatcher.value && t.status === "pending_assignment") {
+  if (isManager.value && t.status === "pending_assignment") {
     const options = handlerOptions(false);
     list.push(options.length
       ? action("assign", "分派", UserAddIcon, "assignments", [{ name: "assignee_id", label: "IT工程师", options }])
       : { key: "assign", label: "分派", icon: UserAddIcon, run: () => MessagePlugin.warning("当前处理组没有可用的IT工程师") });
   }
-  if (t.status === "pending_acceptance" && (isHandler.value || isDispatcher.value)) {
+  if (t.status === "pending_acceptance" && (isHandler.value || isManager.value)) {
     if (isHandler.value) list.push(action("accept", "开始处理", PlayCircleIcon, "accept", [], { message: "开始处理后，提单人将看到处理进展。" }));
     list.push(transfer());
   }
-  if (t.status === "in_progress" && (isHandler.value || isDispatcher.value)) {
+  if (t.status === "in_progress" && (isHandler.value || isManager.value)) {
     if (isHandler.value) list.push({ key: "hold", label: "暂挂", icon: ErrorTriangleIcon, run: () => soon("暂挂") });
     list.push(transfer());
     if (isHandler.value) {
@@ -451,7 +458,10 @@ const actions = computed(() => {
     ], { body: () => ({ ...body(), outcome: "resolved" }), message: "确认问题已解决，单据将关闭。", confirm: "确认关闭" }));
     list.push(action("unresolved", "驳回解决方案", RollbackIcon, "confirmations", [
       { name: "note", label: "驳回原因", required: false, placeholder: "说明仍存在的问题，便于工程师继续处理" },
-    ], { body: () => ({ ...body(), outcome: "unresolved" }), message: "驳回后单据回到处理中。", confirm: "驳回" }));
+    ], {
+      body: () => ({ ...body(), outcome: "unresolved" }), confirm: "驳回",
+      message: `驳回后单据回到处理中。${t.auto_close_at ? `如不处理，系统将于 ${timeText(t.auto_close_at)} 按已解决自动关闭。` : ""}`,
+    }));
   }
   return list;
 });
@@ -525,7 +535,8 @@ async function submitEvaluation() {
 const timeline = computed(() => {
   const t = ticket.value;
   const titles = {
-    created: "创建 单据", assigned: "分派", reassigned: "转交", returned: "退回", accepted: "开始处理", note_added: "添加回复",
+    created: "创建 单据", assigned: "分派", reassigned: "转交", transferred: "转交", returned: "退回", accepted: "开始处理",
+    note_added: "添加回复", auto_closed: "自动关闭",
     result_submitted: "提交解决方案", confirmed_unresolved: "驳回解决方案", confirmed_resolved: "确认可关闭",
     cancelled: "撤销单据", cancellation_requested: "申请撤销", cancellation_approved: "批准撤销",
     cancellation_rejected: "驳回撤销", attachments_added: "追加附件", supplement_added: "添加回复",

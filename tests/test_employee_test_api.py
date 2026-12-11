@@ -95,11 +95,11 @@ class EmployeeTestAPITests(TicketHTTPTestCase):
         self.assertEqual(detail['description'], '原始描述')
         self.assertEqual(detail['history'][-1]['note'], '工号接口补充')
         # Staff handling uses the established role-protected API.
-        dispatcher = self.login('dispatcher')
+        manager = self.login('supervisor')
         handler = self.login('handler')
         version = 2
         for action, token, fields in (
-            ('assignments', dispatcher, {'assignee_id': 'test-handler'}),
+            ('assignments', manager, {'assignee_id': 'test-handler'}),
             ('accept', handler, {}),
             ('results', handler, {'result': '已恢复'}),
         ):
@@ -123,7 +123,7 @@ class EmployeeTestAPITests(TicketHTTPTestCase):
         with connect(self.path) as connection, connection:
             connection.execute("""INSERT INTO iam_profiles
                 (user_id, iam_user_id, employee_number, refreshed_at) VALUES
-                ('test-dispatcher', 'employee-api-staff', '000003', 0)""")
+                ('test-supervisor', 'employee-api-staff', '000003', 0)""")
         staff, _, _ = self.create('000003')
         result = self.request(self.endpoint('/tickets', '000003', scope='visible'))[1]
         self.assertEqual([item['id'] for item in result['items']], [staff['id']])

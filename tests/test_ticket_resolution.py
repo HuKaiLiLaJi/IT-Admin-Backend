@@ -11,7 +11,7 @@ class TicketResolutionTests(TicketHTTPTestCase):
     def setUp(self):
         super().setUp()
         self.submitter = self.login()
-        self.dispatcher = self.login('dispatcher')
+        self.manager = self.login('supervisor')
         self.handler = self.login('handler')
 
     def act(self, ticket, action, token, **fields):
@@ -25,7 +25,7 @@ class TicketResolutionTests(TicketHTTPTestCase):
 
     def active_ticket(self):
         ticket = self.ticket(self.submitter)
-        ticket = self.success(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+        ticket = self.success(ticket, 'assignments', self.manager, assignee_id='test-handler')
         return self.success(ticket, 'accept', self.handler)
 
     def detail(self, ticket):
@@ -84,7 +84,7 @@ class TicketResolutionTests(TicketHTTPTestCase):
         for assigned in (False, True):
             ticket = self.ticket(self.submitter)
             if assigned:
-                ticket = self.success(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+                ticket = self.success(ticket, 'assignments', self.manager, assignee_id='test-handler')
             ticket = self.success(ticket, 'cancel', self.submitter, reason=' 填错了 ')
             self.assertEqual(ticket['status'], 'cancelled')
             self.assertIsInstance(ticket['cancelled_at'], int)
@@ -96,7 +96,7 @@ class TicketResolutionTests(TicketHTTPTestCase):
         ticket, decision = self.pending_request(ticket)
         self.assertEqual(ticket['status'], 'in_progress')
         self.assertEqual(self.act(ticket, 'cancellation-requests', self.submitter, reason='重复')[0], 409)
-        self.assertEqual(self.act(ticket, decision, self.dispatcher, decision='approved', reason='越权')[0], 403)
+        self.assertEqual(self.act(ticket, decision, self.manager, decision='approved', reason='越权')[0], 403)
         self.assertEqual(self.act(ticket, decision, self.submitter, decision='approved', reason='越权')[0], 403)
         ticket = self.success(ticket, decision, self.handler, decision='rejected', reason='需要继续处理')
         self.assertEqual(ticket['status'], 'in_progress')
@@ -111,7 +111,7 @@ class TicketResolutionTests(TicketHTTPTestCase):
     def test_current_handler_after_reassignment_and_revocation(self):
         backup = self.login('handler_backup')
         ticket, decision = self.pending_request(self.active_ticket())
-        ticket = self.success(ticket, 'reassignments', self.dispatcher,
+        ticket = self.success(ticket, 'reassignments', self.manager,
                               assignee_id='test-handler_backup', reason='换人处理')
         self.assertEqual(self.act(ticket, decision, self.handler, decision='approved', reason='旧处理人')[0], 404)
         with connect(self.path) as connection, connection:
@@ -127,10 +127,10 @@ class TicketResolutionTests(TicketHTTPTestCase):
         backup = self.login('handler_backup')
         for started in (False, True):
             ticket = self.ticket(self.submitter)
-            ticket = self.success(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+            ticket = self.success(ticket, 'assignments', self.manager, assignee_id='test-handler')
             if started:
                 ticket = self.success(ticket, 'accept', self.handler)
-            ticket = self.success(ticket, 'reassignments', self.dispatcher,
+            ticket = self.success(ticket, 'reassignments', self.manager,
                                   assignee_id='test-handler_backup', reason='换人')
             self.assertEqual(bool(ticket['cancellation_requires_approval']), started)
             self.assertIsNone(ticket['accepted_at'])
@@ -152,12 +152,12 @@ class TicketResolutionTests(TicketHTTPTestCase):
             self.assertEqual(ticket['status'], 'cancelled')
 
     def test_administrative_ticket_can_be_assigned_and_completed(self):
-        dispatcher = self.login('dispatcher_admin')
+        manager = self.login('supervisor_admin')
         handler = self.login('handler_other')
         ticket = self.ticket(self.submitter, system='test-facility')
-        self.assertEqual(self.act(ticket, 'assignments', self.dispatcher,
+        self.assertEqual(self.act(ticket, 'assignments', self.manager,
                                   assignee_id='test-handler_other')[0], 404)
-        ticket = self.success(ticket, 'assignments', dispatcher, assignee_id='test-handler_other')
+        ticket = self.success(ticket, 'assignments', manager, assignee_id='test-handler_other')
         ticket = self.success(ticket, 'accept', handler)
         ticket = self.success(ticket, 'results', handler, result='设施已修复')
         ticket = self.success(ticket, 'confirmations', self.submitter, result_round=1, outcome='resolved')
@@ -277,7 +277,9 @@ class TicketResolutionTests(TicketHTTPTestCase):
                 names = ', '.join(columns)
                 placeholders = ', '.join('?' for _ in columns)
                 destination.executemany(f'INSERT INTO {table} ({names}) VALUES ({placeholders})',
-                                        source.execute(f'SELECT {names} FROM {table}').fetchall())
+                                        # The system account arrives with schema v12.
+                                        source.execute(f'SELECT {names} FROM {table}'
+                                                       + (" WHERE id != 'system'" if table == 'users' else '')).fetchall())
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:
             source.backup(destination)

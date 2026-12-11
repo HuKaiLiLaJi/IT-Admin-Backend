@@ -27,6 +27,8 @@ from app.iam import IAMClient, IAMError, profile_status, refresh_profile, save_p
 from app.employee_test_api import router as employee_test_router
 from app.sla import load_policy
 from app.wecom import WeComClient, WeComError, find_account, iam_linked, link_account
+from app.ai_dispatch import DispatchClient
+from app.jobs import Worker
 
 
 logger = logging.getLogger(__name__)
@@ -79,7 +81,14 @@ def create_app(path: Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         initialize_database(selected_path)
-        yield
+        worker = Worker(selected_path, application.state) if application.state.background_jobs else None
+        if worker is not None:
+            worker.start()
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.stop()
 
     application = FastAPI(title="内部 IT／行政工单后端", version="0.1.0", lifespan=lifespan)
     application.state.database_path = selected_path
@@ -89,6 +98,9 @@ def create_app(path: Path | None = None) -> FastAPI:
     # Seed test accounts sign in without a password, so a deployment must turn them on explicitly.
     application.state.test_accounts = os.environ.get("IT_ADMIN_TEST_ACCOUNTS") == "1"
     application.state.wecom_client = WeComClient.from_environment()
+    application.state.ai_dispatch_client = DispatchClient.from_environment()
+    # Dispatch, notifications and overdue sweeps run in this process unless turned off (tests, one-off tools).
+    application.state.background_jobs = os.environ.get("IT_ADMIN_BACKGROUND_JOBS", "1") != "0"
     application.include_router(tickets_router)
     application.include_router(employee_test_router)
     static_directory = Path(__file__).with_name("static")
@@ -338,17 +350,17 @@ def create_app(path: Path | None = None) -> FastAPI:
 
     @application.get("/api/v1/support-groups")
     def support_groups(
-        user: Annotated[Principal, Depends(require_role("dispatcher"))], connection: Database,
+        user: Annotated[Principal, Depends(require_role("manager"))], connection: Database,
     ):
         rows = connection.execute("SELECT id, name FROM support_groups WHERE active = 1 ORDER BY id").fetchall()
-        groups = user.group_scopes.get("dispatcher", ())
+        groups = user.group_scopes.get("manager", ())
         return {"items": [dict(row) for row in rows if row["id"] in groups]}
 
     @application.get("/api/v1/support-groups/{group_id}")
     def support_group(
-        group_id: str, user: Annotated[Principal, Depends(require_role("dispatcher"))], connection: Database,
+        group_id: str, user: Annotated[Principal, Depends(require_role("manager"))], connection: Database,
     ):
-        require_group_scope(user, "dispatcher", group_id)
+        require_group_scope(user, "manager", group_id)
         row = connection.execute("SELECT id, name FROM support_groups WHERE id = ? AND active = 1", (group_id,)).fetchone()
         if row is None:
             raise forbidden()

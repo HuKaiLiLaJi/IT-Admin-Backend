@@ -120,7 +120,7 @@ Content-Type: application/json
 | system | 请求传service_system_id，响应system为系统名称。测试系统ID可用it-01 |
 | department、email | 从人员资料带入 |
 | base_site | 对应location，默认使用人员地点 |
-| engineer_employee_no | 建单后由分派人员指定处理人 |
+| engineer_employee_no | 可传 assignee_id 指定；不指定时由后台 AI 自动分派，未成功时由管理者分派 |
 | priority | 旧P1/P3兼容保留，新调用使用urgency四档紧急度 |
 
 首次建单返回201，同会话重试返回200和原工单。以下响应省略了部分字段。

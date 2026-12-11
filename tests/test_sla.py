@@ -10,7 +10,7 @@ class SLATests(TicketHTTPTestCase):
     def setUp(self):
         super().setUp()
         self.submitter = self.login()
-        self.dispatcher = self.login('dispatcher')
+        self.manager = self.login('supervisor')
         self.handler = self.login('handler')
         self.backup = self.login('handler_backup')
         self.clock_patch = patch('app.tickets.time')
@@ -71,11 +71,11 @@ class SLATests(TicketHTTPTestCase):
         self.assertFalse(self.sla(ticket)['response']['breached'])
         self.at(901)
         self.assertTrue(self.sla(ticket)['response']['breached'])
-        ticket = self.action(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+        ticket = self.action(ticket, 'assignments', self.manager, assignee_id='test-handler')
         self.at(1100)
         ticket = self.action(ticket, 'accept', self.handler)
         self.at(1200)
-        ticket = self.action(ticket, 'reassignments', self.dispatcher,
+        ticket = self.action(ticket, 'reassignments', self.manager,
                              assignee_id='test-handler_backup', reason='交接')
         self.assertEqual(self.request(f"/api/v1/tickets/{ticket['id']}/sla", token=self.handler)[0], 404)
         self.at(1300)
@@ -90,7 +90,7 @@ class SLATests(TicketHTTPTestCase):
 
     def test_confirmation_pause_resume_and_multiple_results(self):
         ticket = self.create()
-        ticket = self.action(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+        ticket = self.action(ticket, 'assignments', self.manager, assignee_id='test-handler')
         self.at(10)
         ticket = self.action(ticket, 'accept', self.handler)
         self.at(60)
@@ -126,7 +126,7 @@ class SLATests(TicketHTTPTestCase):
 
     def test_failed_action_rolls_back_sla_and_ticket_together(self):
         ticket = self.create()
-        ticket = self.action(ticket, 'assignments', self.dispatcher, assignee_id='test-handler')
+        ticket = self.action(ticket, 'assignments', self.manager, assignee_id='test-handler')
         with connect(self.path) as connection, connection:
             original = dict(connection.execute('SELECT * FROM ticket_sla').fetchone())
             connection.execute("""CREATE TRIGGER reject_accept BEFORE INSERT ON ticket_history
@@ -151,6 +151,9 @@ class SLATests(TicketHTTPTestCase):
                 connection.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             connection.execute('DROP TABLE login_tickets')
             connection.execute('DROP TABLE wecom_identities')
+            connection.execute('DROP TABLE notifications')
+            connection.execute('DROP TABLE ai_dispatches')
+            connection.execute("DELETE FROM users WHERE id = 'system'")
             connection.execute('PRAGMA user_version = 8')
         with self.assertRaises(sqlite3.OperationalError):
             initialize_database(self.path)

@@ -65,6 +65,16 @@ $env:IT_ADMIN_IAM_PASSWORDLESS = '1'
 
 `base_url` 必须与企业微信后台的可信域名、扫码登录回调域名一致，回调地址为 `<base_url>/api/v1/auth/wecom/callback`。服务器出口 IP 必须在该应用的企业可信 IP 中。首次登录优先使用 IAM 资料，IAM 不可用时仅用企业微信身份新建提交人账号，详见 [前端接口文档](docs/前端接口文档.md) 2.6。
 
+### AI 自动分派与企业微信通知
+
+服务进程内置后台任务（每5秒一轮），负责 AI 自动分派、企业微信消息发送、待确认超期提醒与自动关闭（提交解决方案满5天）、到期自动好评。设置 `IT_ADMIN_BACKGROUND_JOBS=0` 可关闭。企业微信消息复用上面的应用配置，未配置时消息标记为未发送。
+
+AI 自动分派按 OpenAI 兼容的 `chat/completions` 格式调用模型，配置文件为 JSON，通过 `IT_ADMIN_AI_DISPATCH_CONFIG` 指定，未设置时未指定工程师的工单直接通知管理者人工分派。调用会把工单标题、描述、运维系统、Base地和候选工程师姓名发给该模型服务。
+
+```json
+{"base_url": "https://<模型服务>/v1", "api_key": "<密钥>", "model": "<模型名>", "timeout_seconds": 20}
+```
+
 预置测试账号可免密登录，默认停用；设置 `IT_ADMIN_TEST_ACCOUNTS=1` 才启用。一键本地启动默认启用，可预先设为 `0` 关闭。企业微信登录验证完成后，部署环境去掉该变量即关闭测试入口。
 
 ## 本地启动
@@ -113,18 +123,18 @@ Set-Location D:\IT-Admin-Backend
 | 用户名 | 演练用途 |
 | --- | --- |
 | submitter、submitter_other | 两名独立提交人，查看本人工单 |
-| dispatcher | 测试 IT 组手工分派及改派 |
-| dispatcher_admin | 测试行政组手工分派及改派 |
 | handler、handler_backup | 测试 IT 组处理人及备用处理人 |
+| engineer_a、engineer_b、engineer_c | 测试 IT 组占位工程师（正式名单到位前供 AI 分派选择） |
 | handler_other | 测试行政组处理人 |
-| supervisor | 测试 IT 组评价统计 |
+| supervisor | 测试 IT 组管理者：人工分派、改派、评价统计、导出 |
+| supervisor_admin | 测试行政组管理者 |
 | config_admin | 配置管理员测试身份，当前可使用提交人界面 |
 
-先用 submitter 选择“测试办公系统”建单，再用 dispatcher 分派给 handler，由 handler 接单、提交处理结果，最后用 submitter 确认并评价。可在不同浏览器标签分别登录，令牌保存在页面内存中，刷新后重新登录。处理后按“刷新工作台”读取其他账号的最新动作。新报障按“开始新会话”，终态详情可按“关联此单再次报障”。同会话重试返回原单。收到版本冲突后核对自动刷新的详情，再重新填写并提交动作。
+先用 submitter 选择“测试办公系统”建单（可直接指定工程师；未指定时由 AI 自动分派，未配置 AI 时由 supervisor 人工分派），由 handler 接单、提交处理结果，最后用 submitter 确认并评价。可在不同浏览器标签分别登录，令牌保存在页面内存中，刷新后重新登录。处理后按“刷新工作台”读取其他账号的最新动作。新报障按“开始新会话”，终态详情可按“关联此单再次报障”。同会话重试返回原单。收到版本冲突后核对自动刷新的详情，再重新填写并提交动作。
 
 详细接口、账号权限及验证记录见 [开发说明](docs/development.md)。
 
-到期自动好评通过以下命令执行，可重复调用。日常运行需定期调用该命令，详细执行约定见开发说明的 T05 各节。
+服务运行时由后台任务每分钟执行到期自动好评，也可用以下命令手动执行，可重复调用。
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.evaluations

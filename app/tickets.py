@@ -21,6 +21,7 @@ from app.auth import (
 from app.evaluations import evaluation_deadline, expiration_cutoff, save_evaluation
 from app.attachments import FILE_COLUMNS, MAX_FILES, UPLOAD_OPENAPI, bind_files, read_uploads, ticket_files
 from app.sla import create_sla, update_sla, sla_response
+from app.notifications import CONFIRMATION_WINDOW_SECONDS, notify_action, notify_assignee
 
 
 router = APIRouter(prefix="/api/v1")
@@ -52,7 +53,7 @@ class TicketRequest(BaseModel):
     urgency: Urgency | None = None
     location: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] | None = None
     file_ids: list[Identifier] = Field(default_factory=list, max_length=MAX_FILES)
-    # Engineer named by the submitter; without one the ticket waits for the group's dispatcher.
+    # Engineer named by the submitter; without one, automatic dispatch and then the group's managers decide.
     assignee_id: Identifier | None = None
 
 
@@ -83,8 +84,8 @@ class ReassignmentRequest(AssignmentRequest):
     reason: Description
 
 
-class ReturnRequest(ActionRequest):
-    reason: Description
+class TransferRequest(ReassignmentRequest):
+    pass
 
 
 class ResultRequest(ActionRequest):
@@ -167,8 +168,8 @@ def ticket_visibility(user: Principal, scope: TicketScope = 'visible') -> tuple[
     if "handler" in user.roles:
         clauses.append("t.assignee_id = ?")
         values.append(user.id)
-    groups = user.group_scopes.get("dispatcher", ())
-    if "dispatcher" in user.roles and groups:
+    groups = user.group_scopes.get("manager", ())
+    if "manager" in user.roles and groups:
         placeholders = ", ".join("?" for _ in groups)
         clauses.append(f"t.group_id IN ({placeholders})")
         values.extend(groups)
@@ -185,10 +186,12 @@ def action_needed(user: Principal) -> tuple[str, list[str]]:
     if "handler" in user.roles:
         clauses.append("(t.assignee_id = ? AND t.status IN ('pending_acceptance', 'in_progress'))")
         values.append(user.id)
-    groups = user.group_scopes.get("dispatcher", ())
-    if "dispatcher" in user.roles and groups:
+    groups = user.group_scopes.get("manager", ())
+    if "manager" in user.roles and groups:
         placeholders = ", ".join("?" for _ in groups)
-        clauses.append(f"(t.group_id IN ({placeholders}) AND t.status = 'pending_assignment')")
+        # Only tickets automatic dispatch has given up on, or never tried, wait for a manager.
+        clauses.append(f"""(t.group_id IN ({placeholders}) AND t.status = 'pending_assignment' AND NOT EXISTS (
+            SELECT 1 FROM ai_dispatches d WHERE d.ticket_id = t.id AND d.status = 'pending'))""")
         values.extend(groups)
     return "(" + " OR ".join(clauses) + ")", values
 
@@ -197,7 +200,7 @@ def action_needed(user: Principal) -> tuple[str, list[str]]:
 TICKET_SELECT = """SELECT t.*, t.id AS ticket_id, s.name AS system,
                    p.employee_number AS engineer_employee_no, c.previous_ticket_id,
                    su.display_name AS submitter_name, au.display_name AS assignee_name, g.name AS group_name,
-                   -- A returned ticket has no handler to approve, so its submitter cancels directly.
+                   -- A ticket without a handler (returned before N54) has no approver; its submitter cancels directly.
                    t.assignee_id IS NOT NULL AND EXISTS (
                        SELECT 1 FROM ticket_history h WHERE h.ticket_id = t.id
                        AND h.to_status IN ('in_progress', 'awaiting_confirmation')
@@ -214,6 +217,9 @@ def ticket_response(row: sqlite3.Row) -> dict:
     result = dict(row)
     for field in ('created_at', 'updated_at'):
         result[field + '_iso'] = datetime.fromtimestamp(result[field], BEIJING_TIME).isoformat()
+    result['auto_close_at'] = (result['result_submitted_at'] + CONFIRMATION_WINDOW_SECONDS
+                               if result['status'] == 'awaiting_confirmation' and result['result_submitted_at']
+                               else None)
     return result
 
 
@@ -300,10 +306,18 @@ def create_ticket(
                to_assignee_id, note) VALUES (?, 'assigned', ?, 'pending_assignment', 'pending_acceptance', ?, ?, ?)""",
             (ticket_id, user.id, now, body.assignee_id, '提单人指定'),
         )
+    else:
+        # The background worker tries automatic dispatch, then hands over to the group's managers.
+        connection.execute(
+            "INSERT INTO ai_dispatches (ticket_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (ticket_id, now, now, now),
+        )
     create_sla(connection, ticket_id, urgency, now)
     bind_files(connection, body.file_ids, user.id, ticket_id)
-    result = ticket_response(connection.execute(TICKET_SELECT + " WHERE t.id = ?", (ticket_id,)).fetchone())
-    return {**result, "files": ticket_files(connection, ticket_id)}
+    row = connection.execute(TICKET_SELECT + " WHERE t.id = ?", (ticket_id,)).fetchone()
+    if body.assignee_id is not None:
+        notify_assignee(connection, row, body.assignee_id, user.id, now, '提单人指定')
+    return {**ticket_response(row), "files": ticket_files(connection, ticket_id)}
 
 
 def contains(column: str) -> str:
@@ -544,15 +558,13 @@ def check_assignee(connection: sqlite3.Connection, assignee_id: str, group_id: s
 def save_action(
     connection: sqlite3.Connection, ticket: sqlite3.Row, user: Principal,
     action: str, status: str, assignee_id: str | None, note: str | None = None,
-    cancellation_request_id: str | None = None,
+    cancellation_request_id: str | None = None, notify_note: str | None = None,
 ):
     now = int(time.time())
     assigned_at = ticket["assigned_at"]
     accepted_at = ticket["accepted_at"]
-    if action in ("assigned", "reassigned"):
+    if action in ("assigned", "reassigned", "transferred"):
         assigned_at, accepted_at = now, None
-    if action == "returned":
-        assigned_at, accepted_at = None, None
     if action == "accepted":
         accepted_at = now
     result_round = ticket['result_round']
@@ -561,7 +573,7 @@ def save_action(
     if action == 'result_submitted':
         result_round += 1
         result_submitted_at, confirmed_at = now, None
-    if action in ('confirmed_resolved', 'confirmed_unresolved'):
+    if action in ('confirmed_resolved', 'confirmed_unresolved', 'auto_closed'):
         confirmed_at = now
     closed_at = now if status == 'closed' else ticket['closed_at']
     cancelled_at = now if status == 'cancelled' else ticket['cancelled_at']
@@ -580,7 +592,8 @@ def save_action(
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (ticket["id"], action, user.id, ticket["status"], status, now,
          ticket["assignee_id"], assignee_id, note,
-         result_round if action in ('result_submitted', 'confirmed_resolved', 'confirmed_unresolved') else None,
+         result_round if action in ('result_submitted', 'confirmed_resolved', 'confirmed_unresolved', 'auto_closed')
+         else None,
          cancellation_request_id),
     )
     if status in ('closed', 'cancelled'):
@@ -590,6 +603,7 @@ def save_action(
                decision_reason = ?, decided_at = ? WHERE ticket_id = ? AND status = 'pending'""",
             (user.id, '工单已结束', now, ticket['id']),
         )
+    notify_action(connection, ticket, action, assignee_id, user.id, notify_note or note, now)
     return ticket_response(connection.execute(TICKET_SELECT + " WHERE t.id = ?", (ticket["id"],)).fetchone())
 
 
@@ -681,9 +695,22 @@ def list_system_handlers(system_id: str, user: CurrentUser, connection: Database
     return {"items": [dict(row) for row in rows]}
 
 
+@router.get("/handlers")
+def list_all_handlers(user: CurrentUser, connection: Database):
+    # Transfer targets: a ticket filed under the wrong system may belong to any engineer.
+    if "handler" not in user.roles and "manager" not in user.roles:
+        raise forbidden()
+    rows = connection.execute(
+        """SELECT u.id, u.display_name FROM users u WHERE u.active = 1 AND EXISTS (
+               SELECT 1 FROM user_group_scopes s JOIN support_groups g ON g.id = s.group_id
+               WHERE s.user_id = u.id AND s.role = 'handler' AND g.active = 1) ORDER BY u.id""",
+    ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
 @router.get("/support-groups/{group_id}/handlers")
 def list_handlers(group_id: str, user: CurrentUser, connection: Database):
-    require_group_scope(user, "dispatcher", group_id)
+    require_group_scope(user, "manager", group_id)
     rows = connection.execute(
         """SELECT u.id, u.display_name FROM users u
            JOIN user_group_scopes s ON s.user_id = u.id AND s.role = 'handler'
@@ -696,7 +723,7 @@ def list_handlers(group_id: str, user: CurrentUser, connection: Database):
 @router.post("/tickets/{ticket_id}/assignments")
 def assign_ticket(ticket_id: str, body: AssignmentRequest, user: ActionUser, connection: Database):
     ticket = action_ticket(connection, user, ticket_id)
-    require_group_scope(user, "dispatcher", ticket["group_id"])
+    require_group_scope(user, "manager", ticket["group_id"])
     check_action(ticket, body.expected_version, ("pending_assignment",))
     check_assignee(connection, body.assignee_id, ticket["group_id"])
     return save_action(connection, ticket, user, "assigned", "pending_acceptance", body.assignee_id)
@@ -705,7 +732,7 @@ def assign_ticket(ticket_id: str, body: AssignmentRequest, user: ActionUser, con
 @router.post("/tickets/{ticket_id}/reassignments")
 def reassign_ticket(ticket_id: str, body: ReassignmentRequest, user: ActionUser, connection: Database):
     ticket = action_ticket(connection, user, ticket_id)
-    require_group_scope(user, "dispatcher", ticket["group_id"])
+    require_group_scope(user, "manager", ticket["group_id"])
     check_action(ticket, body.expected_version, ("pending_acceptance", "in_progress"))
     check_assignee(connection, body.assignee_id, ticket["group_id"])
     if body.assignee_id == ticket["assignee_id"]:
@@ -722,12 +749,25 @@ def require_current_handler(ticket: sqlite3.Row, user: Principal) -> None:
         raise forbidden()
 
 
-@router.post("/tickets/{ticket_id}/returns")
-def return_ticket(ticket_id: str, body: ReturnRequest, user: ActionUser, connection: Database):
-    # Handlers hand a ticket back to the dispatcher queue; only dispatchers pick the next engineer.
+@router.post("/tickets/{ticket_id}/transfers")
+def transfer_ticket(ticket_id: str, body: TransferRequest, user: ActionUser, connection: Database):
+    # The engineer hands the ticket straight to a colleague, as in the legacy portal; the group stays.
     ticket = action_ticket(connection, user, ticket_id)
     require_current_handler(ticket, user)
     check_action(ticket, body.expected_version, ("pending_acceptance", "in_progress"))
+    if body.assignee_id == user.id:
+        raise HTTPException(status_code=422, detail={
+            "code": "same_assignee", "message": "转交对象须与当前处理人不同",
+        })
+    valid = connection.execute(
+        """SELECT 1 FROM users u JOIN user_group_scopes s ON s.user_id = u.id AND s.role = 'handler'
+           JOIN support_groups g ON g.id = s.group_id AND g.active = 1 WHERE u.id = ? AND u.active = 1""",
+        (body.assignee_id,),
+    ).fetchone()
+    if valid is None:
+        raise HTTPException(status_code=422, detail={
+            "code": "invalid_assignee", "message": "请选择有效的IT工程师",
+        })
     pending = connection.execute(
         "SELECT 1 FROM cancellation_requests WHERE ticket_id = ? AND status = 'pending'", (ticket_id,),
     ).fetchone()
@@ -735,7 +775,7 @@ def return_ticket(ticket_id: str, body: ReturnRequest, user: ActionUser, connect
         raise HTTPException(status_code=409, detail={
             "code": "cancellation_pending", "message": "请先审批提单人的撤销申请",
         })
-    return save_action(connection, ticket, user, "returned", "pending_assignment", None, body.reason)
+    return save_action(connection, ticket, user, "transferred", "pending_acceptance", body.assignee_id, body.reason)
 
 
 @router.post("/tickets/{ticket_id}/accept")
@@ -764,7 +804,8 @@ def submit_result(ticket_id: str, body: ResultRequest, user: ActionUser, connect
     ticket = action_ticket(connection, user, ticket_id)
     require_current_handler(ticket, user)
     check_action(ticket, body.expected_version, ('in_progress',))
-    updated = save_action(connection, ticket, user, 'result_submitted', 'awaiting_confirmation', user.id)
+    updated = save_action(connection, ticket, user, 'result_submitted', 'awaiting_confirmation', user.id,
+                          notify_note=body.result)
     connection.execute(
         """INSERT INTO ticket_results (ticket_id, round, handler_id, content, submitted_at)
            VALUES (?, ?, ?, ?, ?)""",

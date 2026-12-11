@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -110,9 +110,14 @@ class WeComClient:
             "scope": "snsapi_base", "state": state, "agentid": config.agent_id,
         }) + "#wechat_redirect"
 
-    def _fetch(self, path: str, query: dict) -> dict:
-        request = Request(self.config.api_base + path + "?" + urlencode(query),
-                          headers={"Accept": "application/json"}, method="GET")
+    def _fetch(self, path: str, query: dict, body: dict | None = None) -> dict:
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        request = Request(self.config.api_base + path + "?" + urlencode(query), data=data,
+                          headers=headers, method="GET" if body is None else "POST")
         try:
             with self.opener.open(request, timeout=8) as response:
                 raw = response.read(256 * 1024 + 1)
@@ -144,11 +149,30 @@ class WeComClient:
             self._token, self._token_expires = token, time.monotonic() + max(expires_in - 300, 60)
             return token
 
-    def _call(self, path: str, query: dict) -> dict:
-        payload = self._fetch(path, {"access_token": self._access_token(), **query})
+    def _call(self, path: str, query: dict, body: dict | None = None) -> dict:
+        payload = self._fetch(path, {"access_token": self._access_token(), **query}, body)
         if payload.get("errcode") in TOKEN_ERRORS:
-            payload = self._fetch(path, {"access_token": self._access_token(renew=True), **query})
+            payload = self._fetch(path, {"access_token": self._access_token(renew=True), **query}, body)
         return payload
+
+    def ticket_url(self, ticket_id: str, staff: bool) -> str:
+        area = "/workspace/tickets/" if staff else "/tickets/"
+        return self.config.base_url.rstrip("/") + "/#" + area + quote(ticket_id, safe="")
+
+    def send_card(self, user_id: str, title: str, description: str, url: str) -> None:
+        """Send one text card from the app; raises WeComError with the reason when it is not delivered."""
+        payload = self._call("/message/send", {}, {
+            "touser": user_id, "msgtype": "textcard", "agentid": int(self.config.agent_id),
+            "textcard": {"title": title, "description": description, "url": url, "btntxt": "查看详情"},
+        })
+        errcode = payload.get("errcode", 0)
+        if errcode != 0:
+            # Service-side codes are worth a retry; anything else (such as 81013, nobody reachable) is final.
+            raise WeComError("wecom_send_failed", f"企业微信发送失败（{errcode}）",
+                             503 if errcode in SERVICE_ERRORS else 422)
+        # A member outside the app's visible range is reported here while errcode stays 0.
+        if payload.get("invaliduser"):
+            raise WeComError("wecom_recipient_invalid", "接收人不在应用可见范围内", 422)
 
     def user_id(self, code: str) -> str | None:
         """The member's WeCom userid, or None when WeCom does not vouch for a member of this company."""

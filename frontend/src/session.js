@@ -37,7 +37,7 @@ export function resetIntake(previousTicket = null) {
 }
 
 export const hasRole = (role) => Boolean(session.user?.roles.includes(role));
-export const isStaff = () => ["dispatcher", "handler", "manager"].some(hasRole);
+export const isStaff = () => ["handler", "manager"].some(hasRole);
 
 export function clearSession() {
   Object.assign(session, { token: null, user: null, systems: [] });

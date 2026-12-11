@@ -32,7 +32,7 @@ class TicketExportTests(TicketHTTPTestCase):
         self.assertEqual(self.request(path)[0], 401)
         self.assertEqual(self.request(path, token='forged')[0], 401)
         self.assertEqual(self.request(path, headers={'X-Role': 'manager'})[0], 401)
-        for username in ('submitter', 'handler', 'dispatcher', 'config_admin'):
+        for username in ('submitter', 'handler', 'engineer_a', 'config_admin'):
             with self.subTest(username=username):
                 self.assertEqual(self.request(path, token=self.login(username))[0], 403)
         manager = self.login('supervisor')
@@ -47,11 +47,11 @@ class TicketExportTests(TicketHTTPTestCase):
         allowed = self.ticket(submitter)
         self.ticket(submitter, 'test-facility')
         manager = self.login('supervisor')
-        # Own submissions and a dispatcher scope cannot expand the export grant.
+        # Own submissions and a handler scope cannot expand the export grant.
         self.ticket(manager, 'test-facility')
         with connect(self.path) as connection, connection:
-            connection.execute("INSERT INTO user_roles VALUES ('test-supervisor', 'dispatcher')")
-            connection.execute("INSERT INTO user_group_scopes VALUES ('test-supervisor', 'dispatcher', 'test-admin')")
+            connection.execute("INSERT INTO user_roles VALUES ('test-supervisor', 'handler')")
+            connection.execute("INSERT INTO user_group_scopes VALUES ('test-supervisor', 'handler', 'test-admin')")
         rows, _ = self.export(manager)
         self.assertEqual([row['工单编号'] for row in rows], [allowed['id']])
         self.assertEqual(self.export(manager, group_id='test-it')[0], rows)
@@ -150,7 +150,8 @@ class TicketExportTests(TicketHTTPTestCase):
         with connect(self.path) as connection, connection:
             connection.execute('BEGIN IMMEDIATE')
             connection.execute('PRAGMA defer_foreign_keys = ON')
-            for table, column in (('tickets', 'id'), ('ticket_history', 'ticket_id'), ('ticket_sla', 'ticket_id')):
+            for table, column in (('tickets', 'id'), ('ticket_history', 'ticket_id'), ('ticket_sla', 'ticket_id'),
+                                  ('ai_dispatches', 'ticket_id')):
                 connection.execute(f'UPDATE {table} SET {column} = ? WHERE {column} = ?', (legacy_id, ticket['id']))
         self.assertEqual(self.export(self.login('supervisor'), q=legacy_id)[0][0]['工单编号'], legacy_id)
         with self.opener.open(self.url + '/', timeout=5) as response:

@@ -96,7 +96,7 @@ class AttachmentTests(TicketHTTPTestCase):
     def test_owner_binding_and_download_permissions_follow_reassignment(self):
         token = self.login()
         other = self.login('submitter_other')
-        dispatcher = self.login('dispatcher')
+        manager = self.login('supervisor')
         handler = self.login('handler')
         backup = self.login('handler_backup')
         file_id = self.upload(token)[1]['items'][0]['file_id']
@@ -104,31 +104,31 @@ class AttachmentTests(TicketHTTPTestCase):
         self.assertEqual(self.upload(None)[0], 401)
         self.assertEqual(self.raw(path)[0], 401)
         self.assertEqual(self.raw(path, other)[0], 404)
-        self.assertEqual(self.raw(path, dispatcher)[0], 404)
+        self.assertEqual(self.raw(path, manager)[0], 404)
         self.assertEqual(self.create_with_files(other, [file_id])[0], 422)
         status, ticket, _ = self.create_with_files(token, [file_id])
         self.assertEqual(status, 201)
         self.assertEqual(self.create_with_files(token, [file_id])[0], 422)
         assigned = self.request(f"/api/v1/tickets/{ticket['id']}/assignments", 'POST',
-                                {'expected_version': ticket['version'], 'assignee_id': 'test-handler'}, dispatcher)[1]
+                                {'expected_version': ticket['version'], 'assignee_id': 'test-handler'}, manager)[1]
         self.assertEqual(self.raw(path, handler)[0], 200)
-        self.assertEqual(self.raw(path, dispatcher)[0], 200)
+        self.assertEqual(self.raw(path, manager)[0], 200)
         self.assertEqual(self.raw(path, other)[0], 404)
         self.request(f"/api/v1/tickets/{ticket['id']}/reassignments", 'POST',
-                     {'expected_version': assigned['version'], 'assignee_id': 'test-handler_backup', 'reason': '交接'}, dispatcher)
+                     {'expected_version': assigned['version'], 'assignee_id': 'test-handler_backup', 'reason': '交接'}, manager)
         self.assertEqual(self.raw(path, handler)[0], 404)
         self.assertEqual(self.raw(path, backup)[0], 200)
 
     def test_append_version_terminal_states_and_rollback(self):
         token = self.login()
         other = self.login('submitter_other')
-        dispatcher = self.login('dispatcher')
+        manager = self.login('supervisor')
         ticket = self.ticket(token)
         file_id = self.upload(token)[1]['items'][0]['file_id']
         path = f"/api/v1/tickets/{ticket['id']}/attachments"
         body = {'expected_version': 1, 'file_ids': [file_id]}
         self.assertEqual(self.request(path, 'POST', body, other)[0], 404)
-        self.assertEqual(self.request(path, 'POST', body, dispatcher)[0], 403)
+        self.assertEqual(self.request(path, 'POST', body, manager)[0], 403)
         self.assertEqual(self.request(path, 'POST', {**body, 'file_ids': [file_id, file_id]}, token)[0], 422)
         self.assertEqual(self.request(path, 'POST', {**body, 'file_ids': [file_id, 'missing']}, token)[0], 422)
         with connect(self.path) as connection, connection:
@@ -193,7 +193,7 @@ class AttachmentTests(TicketHTTPTestCase):
         valid = {'expected_version': 1, 'description': '补充'}
         self.assertEqual(self.request(path, 'POST', valid)[0], 401)
         self.assertEqual(self.request(path, 'POST', valid, self.login('submitter_other'))[0], 404)
-        self.assertEqual(self.request(path, 'POST', valid, self.login('dispatcher'))[0], 403)
+        self.assertEqual(self.request(path, 'POST', valid, self.login('supervisor'))[0], 403)
         for fields in ({}, {'description': ' \n '}, {'description': None}, {'description': 123},
                        {'description': 'x' * 10001}, {'file_ids': ['x'] * 6}):
             self.assertEqual(self.request(path, 'POST', {'expected_version': 1, **fields}, token)[0], 422)
@@ -271,6 +271,9 @@ class AttachmentTests(TicketHTTPTestCase):
                 destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute('DROP TABLE login_tickets')
             destination.execute('DROP TABLE wecom_identities')
+            destination.execute('DROP TABLE notifications')
+            destination.execute('DROP TABLE ai_dispatches')
+            destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 5')
         broken = Path(self.directory.name) / 'broken.sqlite3'
         with connect(legacy) as source, connect(broken) as destination, destination:

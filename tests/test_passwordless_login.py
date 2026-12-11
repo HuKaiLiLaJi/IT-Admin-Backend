@@ -7,7 +7,7 @@ class PasswordlessLoginTests(HTTPTestCase):
         status, accounts, headers = self.request('/api/v1/auth/test-accounts')
         self.assertEqual(status, 200)
         self.assertEqual(headers['Cache-Control'], 'no-store')
-        self.assertEqual(len(accounts['items']), 9)
+        self.assertEqual(len(accounts['items']), 11)
         self.assertEqual(set(accounts['items'][0]), {'username', 'display_name'})
         for account in accounts['items']:
             status, login, _ = self.request('/api/v1/auth/login', 'POST', {'username': account['username']})
@@ -29,7 +29,7 @@ class PasswordlessLoginTests(HTTPTestCase):
                 SELECT 'wrong-id', 'submitter_other', 'Wrong ID', password_salt, password_hash
                 FROM users WHERE username = 'submitter'""")
         accounts = self.request('/api/v1/auth/test-accounts')[1]['items']
-        self.assertEqual(len(accounts), 7)
+        self.assertEqual(len(accounts), 9)
         for username in ('handler', 'custom', 'submitter_other', 'missing', "' OR 1=1 --"):
             self.assertEqual(self.request('/api/v1/auth/login', 'POST', {'username': username})[0], 401)
         self.assertEqual(self.request('/api/v1/auth/login', 'POST',
@@ -39,11 +39,11 @@ class PasswordlessLoginTests(HTTPTestCase):
         status, login, _ = self.request('/api/v1/auth/login', 'POST', {'username': 'submitter'})
         self.assertEqual(status, 200)
         self.assertEqual(self.request('/api/v1/evaluation-statistics', token=login['access_token'])[0], 403)
-        status, login, _ = self.request('/api/v1/auth/login', 'POST', {'username': 'dispatcher'})
+        status, login, _ = self.request('/api/v1/auth/login', 'POST', {'username': 'supervisor'})
         self.assertEqual(status, 200)
         token = login['access_token']
         self.assertEqual(self.request('/api/v1/support-groups/test-it', token=token)[0], 200)
         self.assertEqual(self.request('/api/v1/support-groups/test-admin', token=token)[0], 403)
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher'")
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
         self.assertEqual(self.request('/api/v1/support-groups/test-it', token=token)[0], 403)

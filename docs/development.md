@@ -1,5 +1,56 @@
 # 开发与验证状态
 
+## 2026-12-11 通知、超期关单、AI 分派与取消分派人员（N54）
+
+本地完成；同日按用户要求部署个人云端测试环境（见本节末），未提交。
+
+- schema v12：
+  - 新增系统账号 `system`（显示名“系统”，停用，不能登录），作为自动动作的操作人。
+  - 新增 notifications（通知队列，dedupe_key 去重）和 ai_dispatches（每张未指定工程师的新单一条）。
+  - 删除 dispatcher 角色及其授权和处理组范围。
+- 新模块：
+  - app/notifications.py：按动作入队、文本卡片排版（转义、512 字节截断）、发送和失败分类。服务异常按 60 秒起指数退避，最多 5 次；企微拒收（如 81013）直接失败；无企微身份记 no_recipient；未配置企微记 disabled。
+  - app/ai_dispatch.py：OpenAI 兼容 chat/completions 客户端，配置 IT_ADMIN_AI_DISPATCH_CONFIG。响应取最外层花括号解析 JSON，所选人须在候选名单内；429 和 5xx 可重试，其余错误不重试。
+  - app/jobs.py：AI 分派、超期提醒与关闭、到期好评、消息发送，以及服务进程内的 Worker 线程（5 秒一轮，扫描每 60 秒），IT_ADMIN_BACKGROUND_JOBS=0 可关闭。模型调用和企微调用都在写锁外进行，写入前重新核对工单状态和版本。
+- 接口变化：
+  - 新增 `POST /tickets/{id}/transfers`（当前处理人转交给任意有效处理人）和 `GET /api/v1/handlers`（handler 或 manager）。
+  - 删除 `POST /tickets/{id}/returns`。
+  - assignments、reassignments、support-groups 系列改为 manager 授权组。
+  - 列表可见范围中的分派组改为管理者授权组；scope=todo 中管理者只看 AI 已放弃或未尝试的待分派单。
+  - 工单响应新增 auto_close_at。
+  - save_action 统一入队通知，提交结果的通知带解决方案正文。
+- 前端：
+  - 分派、改派入口改由管理者使用；工程师的“转交”调用 transfers，可选全体工程师。
+  - 处理信息显示自动关闭时间，动态记录支持“转交”“自动关闭”，角色名去掉分派人员。
+  - 已重新构建，vendor 包哈希不变。
+- 测试数据：
+  - 新增 engineer_a／b／c（占位工程师甲乙丙，测试 IT 组）和 supervisor_admin（测试行政组管理者），移除 dispatcher、dispatcher_admin。
+  - 已有库重复执行 seed 只补新账号。
+- 验证：Linux 临时环境（Python 3.13.5）全量 133 项通过。
+  - 原用例改用管理者分派。迁移用例补充 v12 的降级步骤。
+  - 新增 tests/test_jobs.py 共 7 项：动作入队、发送与失败分类、AI 分派成功／越权选择／人工已处理、重试与未配置、超期提醒一次后关闭（撤销申请作废、评价可用）、Worker 启停、配置文件校验。
+  - 转交和遗留退回单撤销的用例在 test_ticket_actions。
+  - 企业微信和模型接口均用本地模拟，未连真实服务。
+- 部署注意：
+  - 云端测试库会迁移到 v12，测试分派人员账号失去分派权限；需要重新执行 `python -m app.seed` 补建占位工程师和行政组管理者。
+  - 服务器上的企微配置已在，消息会真实发出，但只有在应用可见范围内且已绑定企微身份的人能收到。
+
+2026-12-11 部署个人云端测试环境（用户要求“部署到云端”）：
+- 迁移演练：在数据库快照上演练 v11 到 v12 并执行 seed，原有 6 张工单、6 个附件、23 条历史和 2 条 IAM 映射保留；补建 4 个测试账号，重复执行无变化；完整性检查和外键检查通过。依赖不变。
+- 发布：停服务后备份到 /opt/it-admin-backend/backups/release-n54-20261211095330（SQLite 在线备份、旧 app／README／docs 打包、两个 drop-in）。整体替换 app 目录，同步 README 和三份接口说明。
+- 新增 drop-in 40-test-accounts.conf 设置 IT_ADMIN_TEST_ACCOUNTS=1，保留测试账号。启动后执行 `python -m app.seed`，补建 engineer_a／b／c 和 supervisor_admin。
+- 发布后检查：
+  - 服务 active，schema v12，完整性检查和外键检查通过，日志无错误。
+  - 账号共 15 个（含系统账号），工单、附件、历史数量不变。
+  - 后台任务首轮按规则给两张关闭超过 7 天、未评价的旧测试单记了自动好评。
+  - 公网 health 200，首页加载 index-Cgm8qEaH.js；login-options 中 test_accounts=true、wecom=true。
+- 公网验收（测试账号）：
+  - 建 IT202612110001 不指定工程师：未配置 AI，记为 skipped，管理者待办出现该单。
+  - supervisor 分派给占位工程师甲，甲转交给 test-handler，原退回接口返回 404，提单人直接撤销。
+  - 三条通知均入队，接收人没有企微身份，记为 no_recipient。
+  - 该单保留为已撤销。
+- 未验证：真实企微消息送达（需要把有企微身份的账号设为处理人或管理者）、浏览器界面。
+
 ## 2026-12-10 审视后修复：资料忽略、测试账号默认关闭、退回单撤销
 
 用户在项目审视后要求“先修前三条缺陷”，本地完成，未部署。

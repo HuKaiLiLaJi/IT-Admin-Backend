@@ -6,7 +6,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "backend.sqlite3"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
+# Actor of automatic steps (AI dispatch, overdue closing); it can never sign in.
+SYSTEM_USER_ID = "system"
 
 SCHEMA = (
     """CREATE TABLE users (
@@ -214,6 +216,41 @@ WECOM_SCHEMA = (
 )
 
 
+JOBS_SCHEMA = (
+    # Outgoing WeCom messages, written with the action that causes them and sent after commit.
+    """CREATE TABLE notifications (
+        id INTEGER PRIMARY KEY,
+        ticket_id TEXT NOT NULL REFERENCES tickets(id),
+        recipient_id TEXT NOT NULL REFERENCES users(id),
+        kind TEXT NOT NULL,
+        dedupe_key TEXT UNIQUE,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        staff_link INTEGER NOT NULL CHECK (staff_link IN (0, 1)),
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending', 'sent', 'failed', 'no_recipient', 'disabled')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        sent_at INTEGER
+    )""",
+    "CREATE INDEX notifications_pending ON notifications(next_attempt_at) WHERE status = 'pending'",
+    "CREATE INDEX notifications_ticket ON notifications(ticket_id, id)",
+    # One automatic dispatch per unassigned new ticket; managers take over when it does not succeed.
+    """CREATE TABLE ai_dispatches (
+        ticket_id TEXT PRIMARY KEY REFERENCES tickets(id),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'assigned', 'failed', 'skipped')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL,
+        detail TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )""",
+    "CREATE INDEX ai_dispatches_pending ON ai_dispatches(next_attempt_at) WHERE status = 'pending'",
+)
+
+
 def database_path() -> Path:
     configured = Path(os.environ.get("IT_ADMIN_DATABASE", DEFAULT_DATABASE_PATH))
     if not configured.is_absolute():
@@ -297,3 +334,15 @@ def initialize_database(path: Path) -> None:
             for statement in WECOM_SCHEMA:
                 connection.execute(statement)
             connection.execute("PRAGMA user_version = 11")
+        if version < 12:
+            for statement in JOBS_SCHEMA:
+                connection.execute(statement)
+            connection.execute(
+                """INSERT INTO users (id, username, display_name, password_salt, password_hash, active)
+                   VALUES (?, '__system__', '系统', x'', x'', 0)""", (SYSTEM_USER_ID,),
+            )
+            # The legacy portal has no dispatcher; managers now handle manual assignment.
+            connection.execute("DELETE FROM user_group_scopes WHERE role = 'dispatcher'")
+            connection.execute("DELETE FROM user_roles WHERE role = 'dispatcher'")
+            connection.execute("DELETE FROM roles WHERE code = 'dispatcher'")
+            connection.execute("PRAGMA user_version = 12")

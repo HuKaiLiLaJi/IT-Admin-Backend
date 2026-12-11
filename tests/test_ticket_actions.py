@@ -7,11 +7,14 @@ from app.database import SCHEMA, SCHEMA_VERSION, TICKET_SCHEMA, connect, initial
 from tests.test_tickets import TicketHTTPTestCase
 
 
+IT_HANDLERS = {"test-handler", "test-handler_backup", "test-engineer_a", "test-engineer_b", "test-engineer_c"}
+
+
 class TicketActionTests(TicketHTTPTestCase):
     def setUp(self):
         super().setUp()
         self.submitter = self.login()
-        self.dispatcher = self.login("dispatcher")
+        self.manager = self.login("supervisor")
         self.handler = self.login("handler")
         self.other_handler = self.login("handler_backup")
 
@@ -23,7 +26,7 @@ class TicketActionTests(TicketHTTPTestCase):
 
     def assigned(self):
         ticket = self.ticket(self.submitter)
-        status, ticket, _ = self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler")
+        status, ticket, _ = self.act(ticket, "assignments", self.manager, assignee_id="test-handler")
         self.assertEqual(status, 200)
         return ticket
 
@@ -35,9 +38,9 @@ class TicketActionTests(TicketHTTPTestCase):
         return detail
 
     def test_assignment_accept_note_reassign_and_restart(self):
-        status, choices, _ = self.request("/api/v1/support-groups/test-it/handlers", token=self.dispatcher)
+        status, choices, _ = self.request("/api/v1/support-groups/test-it/handlers", token=self.manager)
         self.assertEqual(status, 200)
-        self.assertEqual({item["id"] for item in choices["items"]}, {"test-handler", "test-handler_backup"})
+        self.assertEqual({item["id"] for item in choices["items"]}, IT_HANDLERS)
         ticket = self.assigned()
         self.assertEqual(ticket["status"], "pending_acceptance")
         self.assertIsInstance(ticket["assigned_at"], int)
@@ -49,7 +52,7 @@ class TicketActionTests(TicketHTTPTestCase):
         status, ticket, _ = self.act(ticket, "notes", self.handler, note=" 已检查线路 ")
         self.assertEqual(status, 200)
         status, ticket, _ = self.act(
-            ticket, "reassignments", self.dispatcher, assignee_id="test-handler_backup", reason=" 转交同组人员 ",
+            ticket, "reassignments", self.manager, assignee_id="test-handler_backup", reason=" 转交同组人员 ",
         )
         self.assertEqual(status, 200)
         self.assertEqual(ticket["status"], "pending_acceptance")
@@ -66,7 +69,7 @@ class TicketActionTests(TicketHTTPTestCase):
                          ["created", "assigned", "accepted", "note_added", "reassigned", "accepted"])
         self.assertEqual(detail["history"][3]["note"], "已检查线路")
         event = detail["history"][4]
-        self.assertEqual(event["actor_id"], "test-dispatcher")
+        self.assertEqual(event["actor_id"], "test-supervisor")
         self.assertEqual(event["from_assignee_id"], "test-handler")
         self.assertEqual(event["to_assignee_id"], "test-handler_backup")
         self.assertEqual(event["note"], "转交同组人员")
@@ -83,37 +86,37 @@ class TicketActionTests(TicketHTTPTestCase):
         ):
             self.assertEqual(self.act(ticket, action, None, **fields)[0], 401)
             self.assertEqual(self.act(ticket, action, self.submitter, **fields)[0], 403)
-        for target in ("missing", "test-submitter", "test-dispatcher", "test-handler_other"):
-            self.assertEqual(self.act(ticket, "assignments", self.dispatcher, assignee_id=target)[0], 422)
+        for target in ("missing", "test-submitter", "test-supervisor", "test-handler_other"):
+            self.assertEqual(self.act(ticket, "assignments", self.manager, assignee_id=target)[0], 422)
         with connect(self.path) as connection, connection:
             connection.execute("UPDATE users SET active = 0 WHERE id = 'test-handler_backup'")
-        self.assertEqual(self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler_backup")[0], 422)
+        self.assertEqual(self.act(ticket, "assignments", self.manager, assignee_id="test-handler_backup")[0], 422)
         with connect(self.path) as connection, connection:
             connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-handler_backup' AND group_id = 'test-it'")
             connection.execute("UPDATE users SET active = 1 WHERE id = 'test-handler_backup'")
-        self.assertEqual(self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler_backup")[0], 422)
+        self.assertEqual(self.act(ticket, "assignments", self.manager, assignee_id="test-handler_backup")[0], 422)
         other_group = self.ticket(self.submitter, "test-facility")
-        self.assertEqual(self.act(other_group, "assignments", self.dispatcher, assignee_id="test-handler_other")[0], 404)
-        self.assertEqual(self.request("/api/v1/support-groups/test-admin/handlers", token=self.dispatcher)[0], 403)
+        self.assertEqual(self.act(other_group, "assignments", self.manager, assignee_id="test-handler_other")[0], 404)
+        self.assertEqual(self.request("/api/v1/support-groups/test-admin/handlers", token=self.manager)[0], 403)
         self.assertEqual(self.request("/api/v1/support-groups/test-it/handlers", token=self.submitter)[0], 403)
         self.assertEqual(len(self.detail(ticket)["history"]), 1)
 
     def test_state_validation_versions_and_pending_reassignment(self):
         ticket = self.assigned()
         self.assertEqual(self.act(ticket, "notes", self.handler, note="提前备注")[0], 409)
-        self.assertEqual(self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler")[0], 409)
+        self.assertEqual(self.act(ticket, "assignments", self.manager, assignee_id="test-handler")[0], 409)
         for body in ({}, {"expected_version": 0}, {"expected_version": True},
                      {"expected_version": "2"}, {"expected_version": 2, "status": "closed"}):
             self.assertEqual(self.request(f"/api/v1/tickets/{ticket['id']}/accept", "POST", body, self.handler)[0], 422)
-        self.assertEqual(self.act(ticket, "reassignments", self.dispatcher,
+        self.assertEqual(self.act(ticket, "reassignments", self.manager,
                                   assignee_id="test-handler", reason="相同处理人")[0], 422)
-        self.assertEqual(self.act(ticket, "reassignments", self.dispatcher,
+        self.assertEqual(self.act(ticket, "reassignments", self.manager,
                                   assignee_id="test-handler_backup", reason=" \n ")[0], 422)
-        status, updated, _ = self.act(ticket, "reassignments", self.dispatcher,
+        status, updated, _ = self.act(ticket, "reassignments", self.manager,
                                       assignee_id="test-handler_backup", reason="待接单交接")
         self.assertEqual(status, 200)
         self.assertEqual(updated["status"], "pending_acceptance")
-        stale = self.act(ticket, "reassignments", self.dispatcher, assignee_id="test-handler", reason="过时请求")
+        stale = self.act(ticket, "reassignments", self.manager, assignee_id="test-handler", reason="过时请求")
         self.assertEqual(stale[0], 409)
         self.assertEqual(stale[1]["detail"]["code"], "version_conflict")
         status, active, _ = self.act(updated, "accept", self.other_handler)
@@ -124,7 +127,7 @@ class TicketActionTests(TicketHTTPTestCase):
         for state in ("awaiting_confirmation", "closed", "cancelled"):
             with connect(self.path) as connection, connection:
                 connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (state, active["id"]))
-            self.assertEqual(self.act(active, "reassignments", self.dispatcher,
+            self.assertEqual(self.act(active, "reassignments", self.manager,
                                       assignee_id="test-handler", reason="禁止的状态夹具")[0], 409)
             self.assertEqual(self.act(active, "notes", self.other_handler, note="进展")[0], 409)
 
@@ -136,7 +139,7 @@ class TicketActionTests(TicketHTTPTestCase):
             def perform(index):
                 barrier.wait(timeout=10)
                 if scenario == "reassign" or (scenario == "mixed" and index == 1):
-                    return self.act(ticket, "reassignments", self.dispatcher,
+                    return self.act(ticket, "reassignments", self.manager,
                                     assignee_id="test-handler_backup", reason="并发改派")
                 return self.act(ticket, "accept", self.handler)
 
@@ -154,10 +157,10 @@ class TicketActionTests(TicketHTTPTestCase):
     def test_failed_history_rolls_back_every_action(self):
         ticket = self.ticket(self.submitter)
         actions = (
-            ("assignments", self.dispatcher, {"assignee_id": "test-handler"}),
+            ("assignments", self.manager, {"assignee_id": "test-handler"}),
             ("accept", self.handler, {}),
             ("notes", self.handler, {"note": "检查记录"}),
-            ("reassignments", self.dispatcher, {"assignee_id": "test-handler_backup", "reason": "交接"}),
+            ("reassignments", self.manager, {"assignee_id": "test-handler_backup", "reason": "交接"}),
         )
         for action, token, fields in actions:
             before = self.detail(ticket)
@@ -174,8 +177,8 @@ class TicketActionTests(TicketHTTPTestCase):
     def test_role_and_scope_revocation(self):
         ticket = self.assigned()
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher'")
-        self.assertEqual(self.act(ticket, "reassignments", self.dispatcher,
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
+        self.assertEqual(self.act(ticket, "reassignments", self.manager,
                                   assignee_id="test-handler_backup", reason="权限已收回")[0], 404)
         with connect(self.path) as connection, connection:
             connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-handler'")
@@ -198,7 +201,9 @@ class TicketActionTests(TicketHTTPTestCase):
                 names = ", ".join(columns)
                 placeholders = ", ".join("?" for _ in columns)
                 destination.executemany(f"INSERT INTO {table} ({names}) VALUES ({placeholders})",
-                                        source.execute(f"SELECT {names} FROM {table}").fetchall())
+                                        # The system account arrives with schema v12.
+                                        source.execute(f"SELECT {names} FROM {table}"
+                                                       + (" WHERE id != 'system'" if table == "users" else "")).fetchall())
         initialize_database(legacy)
         initialize_database(legacy)
         with connect(legacy) as connection:
@@ -224,7 +229,7 @@ class SubmitterAssignmentAndReturnTests(TicketHTTPTestCase):
     def setUp(self):
         super().setUp()
         self.submitter = self.login()
-        self.dispatcher = self.login("dispatcher")
+        self.manager = self.login("supervisor")
         self.handler = self.login("handler")
 
     def create(self, **fields):
@@ -244,11 +249,11 @@ class SubmitterAssignmentAndReturnTests(TicketHTTPTestCase):
     def test_submitter_lists_engineers_and_names_one_on_intake(self):
         status, choices, _ = self.request("/api/v1/service-systems/test-office/handlers", token=self.submitter)
         self.assertEqual(status, 200)
-        self.assertEqual({item["id"] for item in choices["items"]}, {"test-handler", "test-handler_backup"})
+        self.assertEqual({item["id"] for item in choices["items"]}, IT_HANDLERS)
         self.assertEqual(self.request("/api/v1/service-systems/test-office/handlers")[0], 401)
         self.assertEqual(self.request("/api/v1/service-systems/missing/handlers", token=self.submitter)[1]["items"], [])
         # An engineer outside the system's group, or unknown, is rejected without creating a ticket.
-        for assignee in ("test-handler_other", "test-dispatcher", "missing"):
+        for assignee in ("test-handler_other", "test-supervisor", "missing"):
             status, body, _ = self.create(assignee_id=assignee)
             self.assertEqual((status, body["detail"]["code"]), (422, "invalid_assignee"))
         status, ticket, _ = self.create(assignee_id="test-handler")
@@ -266,44 +271,49 @@ class SubmitterAssignmentAndReturnTests(TicketHTTPTestCase):
         status, unnamed, _ = self.create()
         self.assertEqual((status, unnamed["status"], unnamed["assignee_id"]), (201, "pending_assignment", None))
 
-    def test_handler_returns_ticket_to_dispatcher_queue(self):
+    def test_handler_transfers_ticket_to_any_engineer(self):
         status, ticket, _ = self.create(assignee_id="test-handler")
         self.assertEqual(status, 201)
-        self.assertEqual(self.act(ticket, "returns", self.dispatcher, reason="不是我")[0], 403)
-        self.assertEqual(self.act(ticket, "returns", self.handler, reason="  ")[0], 422)
-        status, returned, _ = self.act(ticket, "returns", self.handler, reason=" 非本人负责 ")
+        status, everyone, _ = self.request("/api/v1/handlers", token=self.handler)
         self.assertEqual(status, 200)
-        self.assertEqual((returned["status"], returned["assignee_id"], returned["assigned_at"]),
-                         ("pending_assignment", None, None))
-        self.assertEqual(self.request(f"/api/v1/tickets/{ticket['id']}", token=self.handler)[0], 404)
-        status, ticket, _ = self.act(returned, "assignments", self.dispatcher, assignee_id="test-handler")
-        self.assertEqual(status, 200)
+        self.assertEqual({item["id"] for item in everyone["items"]}, IT_HANDLERS | {"test-handler_other"})
+        self.assertEqual(self.request("/api/v1/handlers", token=self.submitter)[0], 403)
+        # Managers reassign; transfer belongs to the engineer holding the ticket.
+        self.assertEqual(self.act(ticket, "transfers", self.manager, assignee_id="test-handler_backup", reason="x")[0], 403)
+        self.assertEqual(self.act(ticket, "transfers", self.handler, assignee_id="test-handler_backup", reason="  ")[0], 422)
+        for target in ("test-handler", "test-submitter", "missing"):
+            self.assertEqual(self.act(ticket, "transfers", self.handler, assignee_id=target, reason="x")[0], 422)
+        self.assertEqual(self.act(ticket, "returns", self.handler, reason="退回")[0], 404)
         status, ticket, _ = self.act(ticket, "accept", self.handler)
+        # A ticket filed under the wrong system may go to an engineer of another group; the group stays.
+        status, moved, _ = self.act(ticket, "transfers", self.handler, assignee_id="test-handler_other", reason=" 属于行政 ")
         self.assertEqual(status, 200)
-        status, ticket, _ = self.act(ticket, "returns", self.handler, reason="需行政组配合")
-        self.assertEqual((status, ticket["status"], ticket["accepted_at"]), (200, "pending_assignment", None))
-        status, detail, _ = self.request(f"/api/v1/tickets/{ticket['id']}", token=self.submitter)
-        event = detail["history"][-1]
-        self.assertEqual((event["action"], event["from_status"], event["from_assignee_id"], event["note"]),
-                         ("returned", "in_progress", "test-handler", "需行政组配合"))
-        self.assertEqual(self.act(ticket, "returns", self.handler, reason="重复")[0], 404)
-        # Accepted once, the ticket keeps requiring approval to cancel; a pending request blocks returning.
-        status, ticket, _ = self.act(ticket, "assignments", self.dispatcher, assignee_id="test-handler")
-        status, ticket, _ = self.act(ticket, "cancellation-requests", self.submitter, reason="不需要了")
+        self.assertEqual((moved["status"], moved["assignee_id"], moved["group_id"], moved["accepted_at"]),
+                         ("pending_acceptance", "test-handler_other", "test-it", None))
+        self.assertEqual(self.request(f"/api/v1/tickets/{ticket['id']}", token=self.handler)[0], 404)
+        other = self.login("handler_other")
+        event = self.request(f"/api/v1/tickets/{ticket['id']}", token=other)[1]["history"][-1]
+        self.assertEqual((event["action"], event["from_assignee_id"], event["to_assignee_id"], event["note"]),
+                         ("transferred", "test-handler", "test-handler_other", "属于行政"))
+        status, moved, _ = self.act(moved, "accept", other)
         self.assertEqual(status, 200)
-        status, body, _ = self.act(ticket, "returns", self.handler, reason="退回")
+        # A pending cancellation request must be decided before the ticket moves on.
+        status, moved, _ = self.act(moved, "cancellation-requests", self.submitter, reason="不需要了")
+        self.assertEqual(status, 200)
+        status, body, _ = self.act(moved, "transfers", other, assignee_id="test-handler", reason="x")
         self.assertEqual((status, body["detail"]["code"]), (409, "cancellation_pending"))
 
-    def test_returned_ticket_can_be_cancelled_directly(self):
-        # After a return nobody holds the ticket, so the approval path has no approver.
+    def test_legacy_returned_ticket_can_be_cancelled_directly(self):
+        # Tickets returned before N54 sit unassigned after processing; nobody could approve a request.
         status, ticket, _ = self.create(assignee_id="test-handler")
         status, ticket, _ = self.act(ticket, "accept", self.handler)
         self.assertEqual((status, ticket["cancellation_requires_approval"]), (200, 1))
-        status, ticket, _ = self.act(ticket, "returns", self.handler, reason="非本人负责")
-        self.assertEqual((status, ticket["status"], ticket["cancellation_requires_approval"]),
-                         (200, "pending_assignment", 0))
+        with connect(self.path) as connection, connection:
+            connection.execute("""UPDATE tickets SET status = 'pending_assignment', assignee_id = NULL,
+                                  version = version + 1 WHERE id = ?""", (ticket["id"],))
+        ticket = self.request(f"/api/v1/tickets/{ticket['id']}", token=self.submitter)[1]
+        self.assertEqual(ticket["cancellation_requires_approval"], 0)
         status, body, _ = self.act(ticket, "cancellation-requests", self.submitter, reason="不需要了")
         self.assertEqual((status, body["detail"]["code"]), (409, "invalid_ticket_state"))
         status, cancelled, _ = self.act(ticket, "cancel", self.submitter, reason="不需要了")
-        self.assertEqual((status, cancelled["status"], cancelled["cancellation_requires_approval"]),
-                         (200, "cancelled", 0))
+        self.assertEqual((status, cancelled["status"]), (200, "cancelled"))

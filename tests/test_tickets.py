@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from unittest.mock import patch
 
 from app.auth import get_connection
+from app.jobs import dispatch_pending
 from app.database import SCHEMA, SCHEMA_VERSION, connect, initialize_database
 from app.seed import FORM_SYSTEMS, seed_test_data, sync_form_options
 from tests.test_foundation import HTTPTestCase
@@ -54,10 +55,10 @@ class TicketTests(TicketHTTPTestCase):
             created = self.ticket(token, system_id)
             self.assertEqual((created['system'], created['group_id']), (name, 'test-it'))
         self.assertEqual(self.request('/api/v1/tickets', token=self.login('handler_other'))[1]['total'], 0)
-        first = self.request('/api/v1/tickets?service_system_id=it-01', token=self.login('dispatcher'))[1]['items'][0]
+        first = self.request('/api/v1/tickets?service_system_id=it-01', token=self.login('supervisor'))[1]['items'][0]
         assigned = self.request(f"/api/v1/tickets/{first['id']}/assignments", 'POST', {
             'expected_version': first['version'], 'assignee_id': 'test-handler',
-        }, self.login('dispatcher'))
+        }, self.login('supervisor'))
         self.assertEqual(assigned[0], 200, assigned)
         with connect(self.path) as connection, connection:
             connection.execute("UPDATE service_systems SET active = 0, name = '自定义名称' WHERE id = 'it-01'")
@@ -100,6 +101,8 @@ class TicketTests(TicketHTTPTestCase):
             connection.execute('UPDATE ticket_history SET ticket_id = ? WHERE ticket_id = ?',
                                (legacy_id, ticket['id']))
             connection.execute('UPDATE ticket_sla SET ticket_id = ? WHERE ticket_id = ?',
+                               (legacy_id, ticket['id']))
+            connection.execute('UPDATE ai_dispatches SET ticket_id = ? WHERE ticket_id = ?',
                                (legacy_id, ticket['id']))
         url = f'/api/v1/tickets/{legacy_id}'
         self.assertEqual(self.request(url, token=token)[1]['id'], legacy_id)
@@ -174,6 +177,9 @@ class TicketTests(TicketHTTPTestCase):
                 destination.execute(f'ALTER TABLE {table} DROP COLUMN stars')
             destination.execute('DROP TABLE login_tickets')
             destination.execute('DROP TABLE wecom_identities')
+            destination.execute('DROP TABLE notifications')
+            destination.execute('DROP TABLE ai_dispatches')
+            destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 7')
             original = dict(destination.execute('SELECT * FROM tickets').fetchone())
         initialize_database(legacy)
@@ -189,7 +195,7 @@ class TicketTests(TicketHTTPTestCase):
                 connection.execute("UPDATE tickets SET priority = 'P2'")
 
     def test_mine_scope_restricts_multirole_list_detail_and_pagination(self):
-        token = self.login('dispatcher')
+        token = self.login('supervisor')
         other = self.login()
         own = [self.ticket(token) for _ in range(2)]
         visible_other = self.ticket(other)
@@ -209,7 +215,7 @@ class TicketTests(TicketHTTPTestCase):
             self.assertEqual(self.request(url + '?scope=mine')[0], 401)
             self.assertEqual(self.request(url + '?scope=invalid', token=token)[0], 422)
         with connect(self.path) as connection, connection:
-            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-dispatcher' AND role = 'submitter'")
+            connection.execute("DELETE FROM user_roles WHERE user_id = 'test-supervisor' AND role = 'submitter'")
         self.assertEqual(self.request('/api/v1/tickets?scope=mine', token=token)[0], 403)
 
     def test_description_and_system_search_preserves_scope_and_totals(self):
@@ -242,10 +248,10 @@ class TicketTests(TicketHTTPTestCase):
             connection.execute("""INSERT INTO iam_profiles
                 (user_id, iam_user_id, employee_number, refreshed_at) VALUES (?, ?, ?, ?)""",
                 ('test-handler', 'iam-handler-fixture', '000123', 0))
-        dispatcher = self.login('dispatcher')
+        manager = self.login('supervisor')
         url = f"/api/v1/tickets/{ticket['id']}"
         code, assigned, _ = self.request(url + '/assignments', 'POST',
-                                         {'expected_version': ticket['version'], 'assignee_id': 'test-handler'}, dispatcher)
+                                         {'expected_version': ticket['version'], 'assignee_id': 'test-handler'}, manager)
         self.assertEqual(code, 200)
         self.assertEqual(assigned['engineer_employee_no'], '000123')
         detail = self.request(url, token=token)[1]
@@ -256,7 +262,7 @@ class TicketTests(TicketHTTPTestCase):
             self.assertEqual(item['system'], '测试办公系统')
         code, reassigned, _ = self.request(url + '/reassignments', 'POST',
                                            {'expected_version': assigned['version'], 'assignee_id': 'test-handler_backup',
-                                            'reason': '改派到未关联IAM账号'}, dispatcher)
+                                            'reason': '改派到未关联IAM账号'}, manager)
         self.assertEqual(code, 200)
         self.assertIsNone(reassigned['engineer_employee_no'])
 
@@ -316,12 +322,12 @@ class TicketTests(TicketHTTPTestCase):
 
     def test_legacy_column_filters_multi_status_and_todo_scope(self):
         token = self.login()
-        dispatcher = self.login("dispatcher")
+        manager = self.login("supervisor")
         handler = self.login("handler")
         first, second, third = (self.ticket(token) for _ in range(3))
         code, second, _ = self.request(
             f"/api/v1/tickets/{second['id']}/assignments", "POST",
-            {"expected_version": second["version"], "assignee_id": "test-handler"}, dispatcher,
+            {"expected_version": second["version"], "assignee_id": "test-handler"}, manager,
         )
         self.assertEqual(code, 200, second)
         with connect(self.path) as connection, connection:
@@ -347,14 +353,17 @@ class TicketTests(TicketHTTPTestCase):
         ):
             with self.subTest(filters=filters):
                 self.assertCountEqual(listed(filters), expected)
-        self.assertEqual(listed({"scope": "todo"}, dispatcher), ids(first))
+        # A ticket waiting for automatic dispatch is not yet the manager's job.
+        self.assertEqual(listed({"scope": "todo"}, manager), [])
+        dispatch_pending(self.path, None)
+        self.assertEqual(listed({"scope": "todo"}, manager), ids(first))
         self.assertEqual(listed({"scope": "todo"}, handler), ids(second))
         self.assertEqual(listed({"scope": "todo"}, token), [])
         with connect(self.path) as connection, connection:
             connection.execute("UPDATE tickets SET status = 'awaiting_confirmation' WHERE id = ?", (first["id"],))
         self.assertEqual(listed({"scope": "todo"}, token), ids(first))
         self.assertEqual(listed({"scope": "todo"}, self.login("submitter_other")), [])
-        self.assertEqual(listed({"scope": "todo"}, dispatcher), [])
+        self.assertEqual(listed({"scope": "todo"}, manager), [])
         for query in ("urgency=URGENT", "status=closed&status=bogus", "title=" + "x" * 201):
             self.assertEqual(self.request("/api/v1/tickets?" + query, token=token)[0], 422)
 
@@ -494,7 +503,7 @@ class TicketTests(TicketHTTPTestCase):
             ("/api/v1/conversations/missing/ticket", "POST", {"service_system_id": "test-office", "title": "t", "description": "d"}),
             ("/api/v1/tickets", "GET", None), ("/api/v1/tickets/missing", "GET", None),
         ):
-            self.assertEqual(self.request(path, method, body, headers={"X-User-Id": "test-dispatcher"})[0], 401)
+            self.assertEqual(self.request(path, method, body, headers={"X-User-Id": "test-supervisor"})[0], 401)
         token = self.login()
         with connect(self.path) as connection, connection:
             connection.execute("DELETE FROM user_roles WHERE user_id = 'test-submitter'")
@@ -502,11 +511,11 @@ class TicketTests(TicketHTTPTestCase):
 
     def test_scope_filtered_lists_totals_details_and_reassignment(self):
         tokens = {name: self.login(name) for name in (
-            "submitter", "submitter_other", "dispatcher", "handler", "handler_other", "supervisor", "config_admin",
+            "submitter", "submitter_other", "handler", "handler_other", "supervisor", "config_admin",
         )}
         first = self.ticket(tokens["submitter"])
         second = self.ticket(tokens["submitter_other"], "test-facility")
-        third = self.ticket(tokens["dispatcher"])
+        third = self.ticket(tokens["supervisor"])
 
         def assert_visible(name, expected):
             token = tokens[name]
@@ -525,8 +534,9 @@ class TicketTests(TicketHTTPTestCase):
 
         assert_visible("submitter", [first["id"]])
         assert_visible("submitter_other", [second["id"]])
-        assert_visible("dispatcher", [first["id"], third["id"]])
-        for name in ("handler", "handler_other", "supervisor", "config_admin"):
+        # Managers see their group's tickets; the old dispatcher role is gone (N54).
+        assert_visible("supervisor", [first["id"], third["id"]])
+        for name in ("handler", "handler_other", "config_admin"):
             assert_visible(name, [])
         # Assignment is a T03 fixture. No state-changing API is introduced in T02.
         with connect(self.path) as connection, connection:
@@ -534,10 +544,10 @@ class TicketTests(TicketHTTPTestCase):
         assert_visible("handler", [first["id"]])
         with connect(self.path) as connection, connection:
             connection.execute("UPDATE tickets SET assignee_id = 'test-handler_other' WHERE id = ?", (first["id"],))
-            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-dispatcher'")
+            connection.execute("DELETE FROM user_group_scopes WHERE user_id = 'test-supervisor'")
         assert_visible("handler", [])
         assert_visible("handler_other", [first["id"]])
-        assert_visible("dispatcher", [third["id"]])
+        assert_visible("supervisor", [third["id"]])
         missing = self.request("/api/v1/tickets/missing", token=tokens["submitter"])
         hidden = self.request(f"/api/v1/tickets/{second['id']}", token=tokens["submitter"])
         self.assertEqual(missing[:2], hidden[:2])

@@ -10,7 +10,7 @@ export const statusFilters = [
 ];
 export const urgencyNames = { MORE_HIGH: "最紧急", HIGH: "高", MEDIUM: "中", LOW: "低" };
 export const roleNames = {
-  submitter: "提单人", dispatcher: "分派人员", handler: "IT工程师", manager: "管理者", config_admin: "配置管理员",
+  submitter: "提单人", handler: "IT工程师", manager: "管理者", config_admin: "配置管理员",
 };
 export const sourceNames = { active: "员工评价", automatic: "到期自动好评" };
 export const decisionNames = { pending: "待审批", approved: "已批准", rejected: "已驳回", superseded: "工单已结束" };
