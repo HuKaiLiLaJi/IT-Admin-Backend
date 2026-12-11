@@ -27,6 +27,7 @@ from app.iam import IAMClient, IAMError, profile_status, refresh_profile, save_p
 from app.employee_test_api import router as employee_test_router
 from app.sla import load_policy
 from app.wecom import WeComClient, WeComError, find_account, iam_linked, link_account
+from app.wecom_numbers import employee_number_for
 from app.ai_dispatch import DispatchClient
 from app.jobs import Worker
 
@@ -275,10 +276,14 @@ def create_app(path: Path | None = None) -> FastAPI:
         account = find_account(connection, wecom_user_id)
         linked = account is not None and iam_linked(connection, account["id"])
         profile = None
-        if not linked and application.state.iam_client is not None:
+        employee_number = employee_number_for(connection, wecom_user_id) if not linked else None
+        if employee_number is not None and application.state.iam_client is not None:
             try:
-                profile = application.state.iam_client.lookup(qywx_id=wecom_user_id)
+                profile = application.state.iam_client.lookup(username=employee_number)
             except IAMError:
+                profile = None
+            # The mapping only points the way; IAM must not tie that number to another WeCom account.
+            if profile is not None and profile.qywx_id not in (None, wecom_user_id):
                 profile = None
         display_name = client.display_name(wecom_user_id) if not linked and profile is None else None
         try:

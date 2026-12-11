@@ -6,7 +6,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "backend.sqlite3"
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 # Actor of automatic steps (AI dispatch, overdue closing); it can never sign in.
 SYSTEM_USER_ID = "system"
 
@@ -251,6 +251,15 @@ JOBS_SCHEMA = (
 )
 
 
+WECOM_NUMBER_SCHEMA = (
+    # Pinyin WeCom userids of early hires -> employee number, imported from the WeCom export.
+    """CREATE TABLE wecom_employee_numbers (
+        wecom_user_id TEXT PRIMARY KEY,
+        employee_number TEXT NOT NULL UNIQUE
+    )""",
+)
+
+
 def database_path() -> Path:
     configured = Path(os.environ.get("IT_ADMIN_DATABASE", DEFAULT_DATABASE_PATH))
     if not configured.is_absolute():
@@ -346,3 +355,7 @@ def initialize_database(path: Path) -> None:
             connection.execute("DELETE FROM user_roles WHERE role = 'dispatcher'")
             connection.execute("DELETE FROM roles WHERE code = 'dispatcher'")
             connection.execute("PRAGMA user_version = 12")
+        if version < 13:
+            for statement in WECOM_NUMBER_SCHEMA:
+                connection.execute(statement)
+            connection.execute("PRAGMA user_version = 13")

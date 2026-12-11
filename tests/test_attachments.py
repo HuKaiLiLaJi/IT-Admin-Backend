@@ -273,6 +273,7 @@ class AttachmentTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE wecom_identities')
             destination.execute('DROP TABLE notifications')
             destination.execute('DROP TABLE ai_dispatches')
+            destination.execute('DROP TABLE wecom_employee_numbers')
             destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 5')
         broken = Path(self.directory.name) / 'broken.sqlite3'

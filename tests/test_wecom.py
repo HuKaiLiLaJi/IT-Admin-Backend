@@ -1,7 +1,10 @@
 import io
 import json
+import sqlite3
 import tempfile
 import time
+import unittest
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -10,9 +13,10 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from app.database import connect
+from app.database import connect, initialize_database
 from app.iam import IAMError, save_profile
 from app.wecom import WeComClient, WeComConfig, WeComError
+from app.wecom_numbers import employee_number_for, read_pairs, replace_numbers
 from tests.test_foundation import TEST_PASSWORD, HTTPTestCase
 from tests.test_iam import PROFILE
 
@@ -177,6 +181,10 @@ class WeComLoginTests(HTTPTestCase):
         self.assertEqual(status, 200)
         return body
 
+    def map_number(self, wecom_user_id, employee_number):
+        with connect(self.path) as connection, connection:
+            connection.execute("INSERT INTO wecom_employee_numbers VALUES (?, ?)", (wecom_user_id, employee_number))
+
     def test_start_redirects_with_browser_bound_state(self):
         self.assertTrue(self.request("/api/v1/auth/login-options")[1]["wecom"])
         location, state, cookie = self.start()
@@ -233,11 +241,12 @@ class WeComLoginTests(HTTPTestCase):
 
     def test_iam_profile_is_used_when_available_and_attached_later(self):
         self.wecom.codes.update({"a": PROFILE.qywx_id, "b": PROFILE.qywx_id, "c": PROFILE.qywx_id})
+        self.map_number(PROFILE.qywx_id, PROFILE.employee_number)
         self.app.state.iam_client = Mock()
         self.app.state.iam_client.lookup.side_effect = IAMError("iam_unavailable", "IAM 暂时无法连接", 503)
         first = self.me(self.sign_in("a")[1])
         self.assertEqual(first["username"], f"wecom:{PROFILE.qywx_id}")
-        self.app.state.iam_client.lookup.assert_called_once_with(qywx_id=PROFILE.qywx_id)
+        self.app.state.iam_client.lookup.assert_called_once_with(username=PROFILE.employee_number)
         # Once IAM answers, the same account gains the employee number and department.
         self.app.state.iam_client.lookup.side_effect = None
         self.app.state.iam_client.lookup.return_value = PROFILE
@@ -256,6 +265,7 @@ class WeComLoginTests(HTTPTestCase):
             connection.execute("BEGIN IMMEDIATE")
             imported = save_profile(connection, other, password="Personnel-Test-2026!")
         self.wecom.codes.update({"new": PROFILE.qywx_id, "old": other.qywx_id})
+        self.map_number(PROFILE.qywx_id, PROFILE.employee_number)
         self.app.state.iam_client = Mock()
         self.app.state.iam_client.lookup.return_value = PROFILE
         created = self.me(self.sign_in("new")[1])
@@ -264,6 +274,24 @@ class WeComLoginTests(HTTPTestCase):
         existing = self.me(self.sign_in("old")[1])
         self.assertEqual(existing["id"], imported)
         self.app.state.iam_client.lookup.assert_not_called()
+
+    def test_userid_is_mapped_to_employee_number_and_checked_against_iam(self):
+        numeric = replace(PROFILE, iam_user_id="iam-numeric", employee_number="123456", qywx_id="123456")
+        self.wecom.codes.update({"digits": "123456", "unmapped": "wangwu", "mismatch": "zhaoliu"})
+        self.map_number("zhaoliu", "654321")
+        self.app.state.iam_client = Mock()
+        # A numeric userid is the employee number itself.
+        self.app.state.iam_client.lookup.return_value = numeric
+        self.assertEqual(self.me(self.sign_in("digits")[1])["username"], "123456")
+        self.app.state.iam_client.lookup.assert_called_once_with(username="123456")
+        # A pinyin userid missing from the export is not looked up at all.
+        self.app.state.iam_client.lookup.reset_mock()
+        self.assertEqual(self.me(self.sign_in("unmapped")[1])["username"], "wecom:wangwu")
+        self.app.state.iam_client.lookup.assert_not_called()
+        # IAM naming a different WeCom account for the mapped number keeps the account WeCom-only.
+        self.app.state.iam_client.lookup.return_value = replace(PROFILE, employee_number="654321", qywx_id="someone")
+        self.assertEqual(self.me(self.sign_in("mismatch")[1])["username"], "wecom:zhaoliu")
+        self.app.state.iam_client.lookup.assert_called_once_with(username="654321")
 
     def test_inactive_account_conflict_and_expired_ticket(self):
         self.wecom.codes.update({"a": "zhangsan", "b": "zhangsan", "c": "wangwu"})
@@ -307,3 +335,41 @@ class WeComLoginTests(HTTPTestCase):
         self.assertEqual(self.request("/api/v1/auth/test-accounts")[1]["items"], [])
         for body in ({"username": "submitter"}, {"username": "submitter", "password": TEST_PASSWORD}):
             self.assertEqual(self.request("/api/v1/auth/login", "POST", body)[0], 401)
+
+
+def sheet_file(path, rows):
+    """A minimal xlsx: the first row uses shared strings, the rest inline strings, as exports mix both."""
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    shared = "".join(f"<si><t>{value}</t></si>" for value in rows[0])
+    body = "<row r=\"1\">" + "".join(
+        f"<c r=\"{column}1\" t=\"s\"><v>{index}</v></c>" for index, column in enumerate("AB")) + "</row>"
+    for number, row in enumerate(rows[1:], start=2):
+        body += f"<row r=\"{number}\">" + "".join(
+            f"<c r=\"{column}{number}\" t=\"inlineStr\"><is><t>{value}</t></is></c>"
+            for column, value in zip("AB", row)) + "</row>"
+    with zipfile.ZipFile(path, "w") as book:
+        book.writestr("xl/sharedStrings.xml", f"<sst xmlns=\"{main}\">{shared}</sst>")
+        book.writestr("xl/worksheets/sheet1.xml", f"<worksheet xmlns=\"{main}\"><sheetData>{body}</sheetData></worksheet>")
+
+
+class WeComNumberTests(unittest.TestCase):
+    def test_export_is_read_and_replaces_previous_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            export = Path(directory) / "export.xlsx"
+            sheet_file(export, [("userId", "employeeNo"), ("企业微信账号ID", "工号"),
+                                ("dingjian", "005809"), (" wuzimin ", "201892"), ("broken", "")])
+            pairs, skipped = read_pairs(export)
+            self.assertEqual((pairs, skipped), ([("dingjian", "005809"), ("wuzimin", "201892")], 3))
+            database = Path(directory) / "numbers.sqlite3"
+            initialize_database(database)
+            with connect(database) as connection:
+                with connection:
+                    connection.execute("INSERT INTO wecom_employee_numbers VALUES ('former', '000001')")
+                    replace_numbers(connection, pairs)
+                self.assertEqual(employee_number_for(connection, "dingjian"), "005809")
+                self.assertIsNone(employee_number_for(connection, "former"))
+                self.assertIsNone(employee_number_for(connection, "lisi"))
+                self.assertEqual(employee_number_for(connection, "010591"), "010591")
+                with self.assertRaises(sqlite3.IntegrityError), connection:
+                    replace_numbers(connection, [("a", "1"), ("b", "1")])
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM wecom_employee_numbers").fetchone()[0], 2)

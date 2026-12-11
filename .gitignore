@@ -13,6 +13,10 @@ data/
 *.pem
 *.key
 IAM系统授权信息工单系统.md
+# IAM 管理员提供的授权、内部接口文档与截图，只留本地
+IAM管理员发给我的东西/
+# 企微 userid 与工号对应表（全员个人信息），只留本地
+企微工号账号对应表*.xlsx
 
 # Frontend build tooling (built output is committed under app/static)
 frontend/node_modules/

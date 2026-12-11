@@ -21,6 +21,7 @@ from app.database import connect, database_path, initialize_database
 
 
 CACHE_SECONDS = 3600
+GATEWAY_ATTEMPTS = 3
 
 
 class IAMError(Exception):
@@ -84,9 +85,7 @@ class IAMClient:
         config = os.environ.get("IT_ADMIN_IAM_CONFIG")
         return cls.from_file(Path(config)) if config else None
 
-    def lookup(self, *, username: str | None = None, qywx_id: str | None = None) -> EmployeeProfile:
-        value = username if username is not None else qywx_id
-        key = "username" if username is not None else "sys_ext_props[qywx_id][eq]"
+    def signed_request(self, query: dict) -> Request:
         nonce = uuid4().hex
         timestamp = int(time.time() * 1000)
         message = f"/v1/usersnonce={nonce}&timestamp={timestamp}{self.secret_key}"
@@ -95,23 +94,34 @@ class IAMClient:
         except ValueError:
             raise IAMError("iam_configuration", "当前 Python 运行环境不支持 IAM 所需的 SM3 鉴权", 503) from None
         signature = f"{nonce}${timestamp}$v2${self.access_key}$sm3${digest}"
-        request = Request(self.url + "?" + urlencode({key: value, "status": "1"}), headers={
+        return Request(self.url + "?" + urlencode(query), headers={
             "X-Idmesh-Signature": signature, "Accept": "application/json",
         }, method="GET")
-        try:
-            with self.opener.open(request, timeout=8) as response:
-                raw = response.read(1024 * 1024 + 1)
-                if len(raw) > 1024 * 1024:
-                    raise IAMError("iam_invalid_response", "IAM 返回内容超过允许大小")
-                payload = json.loads(raw.decode("utf-8"))
-        except HTTPError as error:
-            code = "iam_authentication_failed" if error.code in (401, 403) else "iam_http_error"
-            error.close()
-            raise IAMError(code, "IAM 接口拒绝请求，请检查授权配置或联系管理员") from None
-        except (URLError, TimeoutError, OSError):
-            raise IAMError("iam_unavailable", "IAM 暂时无法连接，请稍后重试", 503) from None
-        except (ValueError, UnicodeError):
-            raise IAMError("iam_invalid_response", "IAM 返回内容格式无效") from None
+
+    def lookup(self, *, username: str | None = None, qywx_id: str | None = None) -> EmployeeProfile:
+        """qywx_id filtering is undocumented and unreliable at the gateway; sign-in maps userids to numbers instead."""
+        value = username if username is not None else qywx_id
+        key = "username" if username is not None else "sys_ext_props[qywx_id][eq]"
+        for attempt in range(1, GATEWAY_ATTEMPTS + 1):
+            try:
+                with self.opener.open(self.signed_request({key: value, "status": "1"}), timeout=8) as response:
+                    raw = response.read(1024 * 1024 + 1)
+                    if len(raw) > 1024 * 1024:
+                        raise IAMError("iam_invalid_response", "IAM 返回内容超过允许大小")
+                    payload = json.loads(raw.decode("utf-8"))
+                break
+            except HTTPError as error:
+                error.close()
+                # The ESB gateway answers 5xx now and then (and also when nothing matches): ask again.
+                if error.code >= 500 and attempt < GATEWAY_ATTEMPTS:
+                    time.sleep(0.2 * attempt)
+                    continue
+                code = "iam_authentication_failed" if error.code in (401, 403) else "iam_http_error"
+                raise IAMError(code, "IAM 接口拒绝请求，请检查授权配置或联系管理员") from None
+            except (URLError, TimeoutError, OSError):
+                raise IAMError("iam_unavailable", "IAM 暂时无法连接，请稍后重试", 503) from None
+            except (ValueError, UnicodeError):
+                raise IAMError("iam_invalid_response", "IAM 返回内容格式无效") from None
         rows = payload.get("data") or [] if isinstance(payload, dict) else []
         if not rows:
             raise IAMError("iam_no_match", "IAM 未返回符合条件的在职人员，请核对标识或联系管理员", 422)

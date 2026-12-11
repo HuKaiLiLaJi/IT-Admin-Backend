@@ -153,6 +153,7 @@ class SLATests(TicketHTTPTestCase):
             connection.execute('DROP TABLE wecom_identities')
             connection.execute('DROP TABLE notifications')
             connection.execute('DROP TABLE ai_dispatches')
+            connection.execute('DROP TABLE wecom_employee_numbers')
             connection.execute("DELETE FROM users WHERE id = 'system'")
             connection.execute('PRAGMA user_version = 8')
         with self.assertRaises(sqlite3.OperationalError):

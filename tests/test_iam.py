@@ -4,7 +4,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
@@ -82,6 +82,22 @@ class IAMTests(HTTPTestCase):
         client.opener = Mock()
         client.opener.open.return_value = io.BytesIO(json.dumps(data).encode())
         return client
+
+    def test_gateway_errors_are_retried_with_fresh_signatures(self):
+        client = IAMClient("fixture-access", "fixture-secret", "https://iam.example.invalid/users")
+        client.opener = Mock()
+        client.opener.open.side_effect = [HTTPError("url", 502, "bad gateway", {}, None), io.BytesIO(json.dumps(payload()).encode())]
+        with patch("app.iam.time.sleep") as sleep:
+            self.assertEqual(client.lookup(username=PROFILE.employee_number), PROFILE)
+        signatures = [call.args[0].get_header("X-idmesh-signature") for call in client.opener.open.call_args_list]
+        self.assertEqual((len(signatures), len(set(signatures)), sleep.call_count), (2, 2, 1))
+        for failure, calls in ((HTTPError("url", 502, "bad gateway", {}, None), 3),
+                               (HTTPError("url", 403, "forbidden", {}, None), 1)):
+            client.opener.open.reset_mock()
+            client.opener.open.side_effect = failure
+            with patch("app.iam.time.sleep"), self.assertRaises(IAMError):
+                client.lookup(username=PROFILE.employee_number)
+            self.assertEqual(client.opener.open.call_count, calls)
 
     def test_lookup_filters_and_safe_errors(self):
         for query in ({"username": PROFILE.employee_number}, {"qywx_id": PROFILE.qywx_id}):
@@ -189,6 +205,7 @@ class IAMTests(HTTPTestCase):
             destination.execute("DROP TABLE wecom_identities")
             destination.execute("DROP TABLE notifications")
             destination.execute("DROP TABLE ai_dispatches")
+            destination.execute("DROP TABLE wecom_employee_numbers")
             destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute("PRAGMA user_version = 6")
         broken = Path(self.directory.name) / "broken.sqlite3"

@@ -109,6 +109,7 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE wecom_identities')
             destination.execute('DROP TABLE notifications')
             destination.execute('DROP TABLE ai_dispatches')
+            destination.execute('DROP TABLE wecom_employee_numbers')
             destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 9')
         initialize_database(legacy)
@@ -259,6 +260,7 @@ class EvaluationTests(TicketHTTPTestCase):
             destination.execute('DROP TABLE wecom_identities')
             destination.execute('DROP TABLE notifications')
             destination.execute('DROP TABLE ai_dispatches')
+            destination.execute('DROP TABLE wecom_employee_numbers')
             destination.execute("DELETE FROM users WHERE id = 'system'")
             destination.execute('PRAGMA user_version = 4')
         broken = Path(self.directory.name) / 'broken.sqlite3'
