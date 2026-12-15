@@ -458,15 +458,6 @@ a { color: inherit; text-decoration: none; }
 .file-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 /* Login */
-.login-page { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: linear-gradient(120deg, #1d39a8 0%, #2346bd 45%, #2056c9 100%); padding: 24px; box-sizing: border-box; }
-.login-panel { width: 420px; max-width: 100%; background: #fff; border-radius: 8px; padding: 36px 40px 32px; box-shadow: 0 10px 30px rgba(10, 30, 90, .25); box-sizing: border-box; }
-.login-logo { height: 40px; }
-.login-title { font-size: 24px; margin: 22px 0 4px; font-weight: 500; }
-.login-subtitle { color: var(--text-3); margin: 0 0 16px; font-size: 13px; }
-.login-form { padding-top: 20px; }
-.login-hint { margin-top: 12px; }
-.login-divider { margin: 20px 0 4px; color: #86909c; font-size: 13px; }
-.login-footer { margin-top: 24px; color: rgba(255, 255, 255, .75); font-size: 12px; }
 
 /* Narrower desktops */
 @media (max-width: 1700px) {

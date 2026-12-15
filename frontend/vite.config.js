@@ -33,6 +33,8 @@ export default defineConfig({
         // Each entry loads only its own component library: Vue is shared, the other packages serve TDesign.
         codeSplitting: {
           groups: [
+            // Loaded on demand by the login page.
+            { name: "wecom", test: /node_modules[\\/]@wecom[\\/]/, priority: 4 },
             { name: "vue", test: /node_modules[\\/](vue|@vue|vue-router)[\\/]/, priority: 3 },
             { name: "vant", test: /node_modules[\\/](vant|@vant)[\\/]/, priority: 2 },
             { name: "tdesign", test: /node_modules[\\/]/, priority: 1 },

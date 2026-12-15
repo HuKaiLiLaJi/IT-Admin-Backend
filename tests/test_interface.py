@@ -32,6 +32,7 @@ class InterfaceTests(HTTPTestCase):
                 self.assertEqual(response.headers['Cache-Control'], expected_cache)
                 self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
                 self.assertIn("script-src 'self'", response.headers['Content-Security-Policy'])
+                self.assertIn('frame-src https://login.work.weixin.qq.com;', response.headers['Content-Security-Policy'])
                 body = response.read().decode('utf-8')
                 if path != '/':
                     bundle += body

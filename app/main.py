@@ -27,7 +27,7 @@ from app.tickets import router as tickets_router
 from app.iam import IAMClient, IAMError, profile_status, refresh_profile, save_profile
 from app.employee_test_api import router as employee_test_router
 from app.sla import load_policy
-from app.wecom import WeComClient, WeComError, find_account, iam_linked, link_account
+from app.wecom import PANEL_ORIGIN, WeComClient, WeComError, find_account, iam_linked, link_account
 from app.wecom_numbers import employee_number_for
 from app.ai_dispatch import DispatchClient
 from app.jobs import Worker
@@ -45,6 +45,7 @@ WECOM_UI_COOKIE = "wecom_login_ui"
 UI_COOKIE = "it_admin_ui"
 MOBILE_AGENT = re.compile(r"iPhone|iPod|Android|HarmonyOS|Mobile", re.IGNORECASE)
 WECOM_STATE_SECONDS = 600
+WECOM_STATE = re.compile(r"[A-Za-z0-9_-]{32}")
 LOGIN_TICKET_SECONDS = 60
 
 
@@ -154,7 +155,7 @@ def create_app(path: Path | None = None) -> FastAPI:
             # The component library positions and sizes elements with inline styles; scripts stay same-origin only.
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                f"connect-src 'self'; frame-src {PANEL_ORIGIN}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
             )
         return response
 
@@ -272,14 +273,7 @@ def create_app(path: Path | None = None) -> FastAPI:
             raise unauthorized()
         return complete_login(connection, user)
 
-    @application.get("/api/v1/auth/wecom/start", include_in_schema=False)
-    def wecom_start(request: Request, mode: str = "auto", ui: str = ""):
-        client = application.state.wecom_client
-        if client is None:
-            return wecom_page(404, "未启用企业微信登录", "当前服务没有配置企业微信登录。")
-        qr = mode == "qr" or (mode != "oauth" and "wxwork" not in request.headers.get("user-agent", "").lower())
-        state = secrets.token_urlsafe(24)
-        response = RedirectResponse(client.authorize_url(state, qr), status_code=302)
+    def remember_wecom_attempt(response: Response, client: WeComClient, state: str, ui: str) -> None:
         # The state is bound to this browser, so a callback started elsewhere cannot sign it in.
         response.set_cookie(WECOM_STATE_COOKIE, state, max_age=WECOM_STATE_SECONDS, path=WECOM_COOKIE_PATH,
                             httponly=True, samesite="lax", secure=client.cookie_secure)
@@ -288,6 +282,29 @@ def create_app(path: Path | None = None) -> FastAPI:
                                 httponly=True, samesite="lax", secure=client.cookie_secure)
         else:
             response.delete_cookie(WECOM_UI_COOKIE, path=WECOM_COOKIE_PATH)
+
+    @application.get("/api/v1/auth/wecom/panel")
+    def wecom_panel(request: Request, response: Response, ui: str = ""):
+        """Parameters of the QR code embedded in the login page; scanning it ends at the same callback."""
+        client = application.state.wecom_client
+        if client is None:
+            raise WeComError("wecom_not_configured", "当前服务没有配置企业微信登录", 404)
+        # The login page asks on every load: login pages open in several tabs share one state.
+        state = request.cookies.get(WECOM_STATE_COOKIE, "")
+        if not WECOM_STATE.fullmatch(state):
+            state = secrets.token_urlsafe(24)
+        remember_wecom_attempt(response, client, state, ui)
+        return {"params": client.panel_params(state), "expires_in": WECOM_STATE_SECONDS}
+
+    @application.get("/api/v1/auth/wecom/start", include_in_schema=False)
+    def wecom_start(request: Request, mode: str = "auto", ui: str = ""):
+        client = application.state.wecom_client
+        if client is None:
+            return wecom_page(404, "未启用企业微信登录", "当前服务没有配置企业微信登录。")
+        qr = mode == "qr" or (mode != "oauth" and "wxwork" not in request.headers.get("user-agent", "").lower())
+        state = secrets.token_urlsafe(24)
+        response = RedirectResponse(client.authorize_url(state, qr), status_code=302)
+        remember_wecom_attempt(response, client, state, ui)
         return response
 
     @application.get("/api/v1/auth/wecom/callback", include_in_schema=False)

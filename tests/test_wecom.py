@@ -41,6 +41,9 @@ class FakeWeCom:
     def authorize_url(self, state, qr):
         return f"https://wecom.invalid/{'qr' if qr else 'oauth'}?state={state}"
 
+    def panel_params(self, state):
+        return {"state": state}
+
     def user_id(self, code):
         if code == "service-down":
             raise WeComError("wecom_unavailable", "企业微信服务暂时不可用，请稍后重试")
@@ -113,6 +116,11 @@ class WeComClientTests(HTTPTestCase):
         self.assertEqual(query["redirect_uri"], ["https://tickets.example.invalid/api/v1/auth/wecom/callback"])
         qr = parse_qs(urlsplit(client.authorize_url("state-2", qr=True)).query)
         self.assertEqual((qr["login_type"], qr["appid"], qr["state"]), (["CorpApp"], ["wwcorp"], ["state-2"]))
+        # The embedded panel must return the code to the page, which then opens the same callback.
+        self.assertEqual(client.panel_params("state-3"), {
+            "login_type": "CorpApp", "appid": "wwcorp", "agentid": "1000124", "state": "state-3",
+            "redirect_uri": "https://tickets.example.invalid/api/v1/auth/wecom/callback",
+            "redirect_type": "callback", "panel_size": "small"})
         self.assertTrue(client.cookie_secure)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "wecom.json"
@@ -201,6 +209,33 @@ class WeComLoginTests(HTTPTestCase):
         status, _, body = self.raw("/api/v1/auth/wecom/start")
         self.assertEqual(status, 404)
         self.assertIn("未启用企业微信登录", body)
+
+    def test_embedded_panel_shares_state_between_tabs_and_signs_in(self):
+        self.wecom.codes["p1"] = "zhangsan"
+
+        def panel(path="", cookie=None):
+            status, headers, body = self.raw("/api/v1/auth/wecom/panel" + path, {"Cookie": cookie} if cookie else {})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            return json.loads(body), headers.get_all("Set-Cookie")
+
+        first, cookies = panel("?ui=m")
+        state = first["params"]["state"]
+        self.assertEqual(first["expires_in"], 600)
+        state_cookie = next(value for value in cookies if value.startswith("wecom_login_state="))
+        self.assertIn(f"wecom_login_state={state}", state_cookie)
+        self.assertIn("HttpOnly", state_cookie)
+        self.assertTrue(any(value.startswith("wecom_login_ui=m") for value in cookies))
+        # A second tab keeps the first tab's QR code valid; a malformed cookie is replaced, a new browser gets its own.
+        self.assertEqual(panel(cookie=f"wecom_login_state={state}")[0]["params"]["state"], state)
+        self.assertNotEqual(panel(cookie="wecom_login_state=short")[0]["params"]["state"], "short")
+        self.assertNotEqual(panel()[0]["params"]["state"], state)
+        status, headers, _ = self.raw(f"/api/v1/auth/wecom/callback?code=p1&state={quote(state)}",
+                                      {"Cookie": f"wecom_login_state={state}; wecom_login_ui=m"})
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith("/m/#/login?wecom_ticket="))
+        self.app.state.wecom_client = None
+        self.assertEqual(self.request("/api/v1/auth/wecom/panel")[0], 404)
 
     def test_callback_rejects_forged_state_unknown_identity_and_service_failure(self):
         self.wecom.codes["good"] = "zhangsan"

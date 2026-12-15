@@ -18,6 +18,8 @@ from app.iam import EmployeeProfile, IAMError, save_profile
 API_BASE = "https://qyapi.weixin.qq.com/cgi-bin"
 OAUTH_URL = "https://open.weixin.qq.com/connect/oauth2/authorize"
 QR_URL = "https://login.work.weixin.qq.com/wwlogin/sso/login"
+# The official SDK embeds its login panel from this origin only.
+PANEL_ORIGIN = "https://login.work.weixin.qq.com"
 CALLBACK_PATH = "/api/v1/auth/wecom/callback"
 # Error codes that describe this server or the app setup rather than the person signing in:
 # system busy, rate limit, IP not trusted, token missing/invalid/expired, bad corp id or secret.
@@ -109,6 +111,15 @@ class WeComClient:
             "appid": config.corp_id, "redirect_uri": config.redirect_uri, "response_type": "code",
             "scope": "snsapi_base", "state": state, "agentid": config.agent_id,
         }) + "#wechat_redirect"
+
+    def panel_params(self, state: str) -> dict:
+        """Options of the official SDK's embedded QR panel, which hands the code back to the page."""
+        config = self.config
+        return {
+            "login_type": "CorpApp", "appid": config.corp_id, "agentid": config.agent_id,
+            "redirect_uri": config.redirect_uri, "state": state,
+            "redirect_type": "callback", "panel_size": "small",
+        }
 
     def _fetch(self, path: str, query: dict, body: dict | None = None) -> dict:
         headers = {"Accept": "application/json"}
