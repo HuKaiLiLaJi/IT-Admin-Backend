@@ -12,11 +12,13 @@
 | 工单ID | 工单响应的id与ticket_id、工单操作路径、previous_ticket_id | `IT202611110001`，已有工单也可能返回UUID |
 | 文件ID | 上传响应的file_id、建单或补充请求的file_ids | `22222222-2222-4222-8222-222222222222`，UUID |
 
-更新日期为2026-12-10。接口路径前加测试服务地址。
+更新日期为2026-12-15。接口路径前加测试服务地址。
 
 本文使用独立工号测试接口 `/api/test/v1`。每次调用都在URL查询参数中传 `employee_no`，例如 `employee_no=900001`，直接执行对应业务操作。工号按字符串传递并保留前导零，请求体仍使用各节列出的业务参数。
 
 ## 测试入口与人员识别
+
+**当前状态：云端的工号测试接口已于2026-12-11关闭，云端 `/api/test/v1` 的请求均返回404 `test_api_disabled`。** 重新开放须先确定机器人服务鉴权方案。下文的参数和响应仍与当前代码一致，可在本机启动服务联调。
 
 云端个人测试地址为 `https://tibaen.solaxpower.com`，交互文档位于 `https://tibaen.solaxpower.com/docs`。原 IP 地址 `http://101.43.60.219` 暂时保留兼容，新接入请使用域名。预置测试工号 `900001` 对应测试提交人，`900002` 对应另一测试提交人，分别访问各自提交的工单。真实员工工号首次建档依赖运行服务器可连接IAM。
 
@@ -46,6 +48,7 @@ GET /api/test/v1/tickets?employee_no=900001&limit=20&offset=0
 | 创建工单 | `POST /api/test/v1/conversations/{conversation_id}/ticket` |
 | 查询本人工单 | `GET /api/test/v1/tickets` |
 | 查询本人详情 | `GET /api/test/v1/tickets/{ticket_id}` |
+| 查询本人工单SLA | `GET /api/test/v1/tickets/{ticket_id}/sla` |
 | 上传附件 | `POST /api/test/v1/attachments` |
 | 下载附件 | `GET /api/test/v1/attachments/{file_id}` |
 | 文字及附件补充 | `POST /api/test/v1/tickets/{ticket_id}/supplements` |
@@ -95,9 +98,9 @@ Content-Type: application/json
 | title | JSON | string | 是 | 去首尾空白后1～200字符 |
 | description | JSON | string | 是 | 员工确认的描述，去首尾空白后1～10000字符 |
 | priority | JSON | string或null | 否 | P1、P3或null，省略保存为空 |
-| urgency | JSON | string或null | 否 | MORE_HIGH、HIGH、MEDIUM、LOW，默认中，与旧priority同时提供时须一致 |
+| urgency | JSON | string或null | 否 | MORE_HIGH、HIGH、MEDIUM、LOW，默认中；与旧priority同时提供时以urgency为准 |
 | location | JSON | string或null | 否 | 去首尾空白后最多200字符，省略、null及空白沿用人员地点 |
-| assignee_id | JSON | string或null | 否 | 指定IT工程师的账号ID，有效时工单直接进入待接单；省略或null时为待分派，由后台 AI 自动分派，未成功通知该组管理者人工分派（前端接口文档 8.4）。工号接口暂未提供按运维系统查询处理人的接口，通常省略 |
+| assignee_id | JSON | string或null | 否 | 指定IT工程师的账号ID，有效时工单直接进入待接单；省略或null时为待分派，由后台 AI 自动分派，未成功通知该组管理者人工分派（前端接口文档 8.3）。工号接口暂未提供按运维系统查询处理人的接口，通常省略 |
 | file_ids | JSON | string[] | 否 | 上传返回的文件ID，默认空数组，最多5项，每项去首尾空白后1～128字符 |
 
 ```http
