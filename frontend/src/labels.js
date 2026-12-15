@@ -46,6 +46,16 @@ export function clockText(seconds) {
   const hours = Math.floor(minutes / 60);
   return hours ? `${hours}时${minutes % 60}分` : `${minutes}分`;
 }
+// Attachment badge as in the legacy pages: a coloured tile with the type's initial (the xlsx tile is green "X").
+const fileKinds = [
+  [/^xlsx?$|^csv$/, "X", "#3fd08f"], [/^docx?$/, "W", "#3a7cf6"], [/^pptx?$/, "P", "#f5823b"], [/^pdf$/, "P", "#f2545b"],
+  [/^(png|jpe?g|gif|bmp|webp)$/, "图", "#8e56f5"], [/^(zip|rar|7z)$/, "Z", "#f5b83b"],
+];
+export function fileKind(name = "") {
+  const extension = (name.split(".").pop() || "").toLowerCase();
+  const [, letter, color] = fileKinds.find(([pattern]) => pattern.test(extension)) || [null, extension.slice(0, 1).toUpperCase() || "F", "#86909c"];
+  return { letter, color };
+}
 export const fileSize = (bytes) => bytes < 1024 * 1024 ? `${Math.max(0.1, bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 
 const palette = ["#2b6cf6", "#8e56f5", "#f59a23", "#20b183", "#f2637b", "#3aa6f5"];

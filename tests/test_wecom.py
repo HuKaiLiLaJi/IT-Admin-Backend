@@ -219,6 +219,28 @@ class WeComLoginTests(HTTPTestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM wecom_identities").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM login_tickets").fetchone()[0], 0)
 
+    def test_sign_in_started_from_mobile_pages_returns_there(self):
+        self.wecom.codes.update({"m1": "zhangsan", "m2": "zhangsan"})
+        status, headers, _ = self.raw("/api/v1/auth/wecom/start?mode=oauth&ui=m", {"User-Agent": "Mozilla/5.0 wxwork/4.1.30"})
+        self.assertEqual(status, 302)
+        cookies = headers.get_all("Set-Cookie")
+        state = parse_qs(urlsplit(headers["Location"]).query)["state"][0]
+        ui_cookie = next(value for value in cookies if value.startswith("wecom_login_ui="))
+        self.assertIn("wecom_login_ui=m", ui_cookie)
+        self.assertIn("Path=/api/v1/auth/wecom", ui_cookie)
+        status, headers, _ = self.raw(f"/api/v1/auth/wecom/callback?code=m1&state={quote(state)}",
+                                      {"Cookie": f"wecom_login_state={state}; wecom_login_ui=m"})
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith("/m/#/login?wecom_ticket="))
+        cleared = [value for value in headers.get_all("Set-Cookie") if value.startswith("wecom_login_ui=")]
+        self.assertTrue(cleared and "Max-Age=0" in cleared[0])
+        # A start without ui=m drops a leftover choice; the desktop return stays the default.
+        _, headers, _ = self.raw("/api/v1/auth/wecom/start")
+        self.assertTrue(any(value.startswith("wecom_login_ui=") and "Max-Age=0" in value for value in headers.get_all("Set-Cookie")))
+        _, state, _ = self.start()
+        status, headers, _ = self.callback("m2", state)
+        self.assertTrue(headers["Location"].startswith("/#/login?wecom_ticket="))
+
     def test_first_sign_in_without_iam_creates_submitter_and_ticket_is_single_use(self):
         self.wecom.codes.update({"c1": "zhangsan", "c2": "zhangsan", "c3": "lisi"})
         self.wecom.names["zhangsan"] = "张三"

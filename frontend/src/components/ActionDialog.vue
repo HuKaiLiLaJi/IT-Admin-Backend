@@ -1,15 +1,14 @@
 <template>
   <t-dialog
-    :visible="Boolean(config)" :header="config?.title" width="520px" :confirm-btn="{ content: config?.confirm || '确定', loading: busy, theme: config?.danger ? 'danger' : 'primary' }"
-    :close-on-overlay-click="false" @confirm="submit" @close="emit('close')"
+    :visible="Boolean(config)" :header="config?.title" :width="config?.width || '560px'" :close-on-overlay-click="false" @close="emit('close')"
   >
     <p v-if="config?.message" class="dialog-message">{{ config.message }}</p>
-    <t-form v-if="config?.fields?.length" label-align="top">
+    <t-form v-if="config?.fields?.length" class="dialog-form" label-align="right" label-width="96px">
       <t-form-item v-for="field in config.fields" :key="field.name" :label="field.label" :required-mark="field.required !== false">
         <t-radio-group v-if="field.type === 'radio'" v-model="values[field.name]" variant="default-filled">
           <t-radio-button v-for="[value, label] in field.options" :key="value" :value="value">{{ label }}</t-radio-button>
         </t-radio-group>
-        <t-select v-else-if="field.options" v-model="values[field.name]" placeholder="请选择">
+        <t-select v-else-if="field.options" v-model="values[field.name]" placeholder="请选择" filterable>
           <t-option v-for="[value, label] in field.options" :key="value" :value="value" :label="label" />
         </t-select>
         <template v-else-if="field.type === 'files'">
@@ -31,6 +30,11 @@
         </div>
       </t-form-item>
     </t-form>
+    <!-- Legacy order: confirm first, then an outlined cancel. -->
+    <template #footer>
+      <t-button :theme="config?.danger ? 'danger' : 'primary'" :loading="busy" @click="submit">{{ config?.confirm || "确定" }}</t-button>
+      <t-button theme="primary" variant="outline" :disabled="busy" @click="emit('close')">取消</t-button>
+    </template>
   </t-dialog>
 </template>
 

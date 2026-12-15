@@ -1,14 +1,63 @@
 # 开发与验证状态
 
+## 2026-12-14 移动端页面（N56）
+
+本地完成，未提交；2026-12-15 按用户要求发布个人云端测试环境（见本节末）。schema 不变（v13）。
+
+- 后端 app/main.py：
+  - 新增 `GET /m/`，返回 app/static/m/index.html；`/m` 301 跳到 `/m/`。
+  - `GET /`：Cookie `it_admin_ui` 为 web 或 m 时按它决定；否则 User-Agent 匹配 iPhone|iPod|Android|HarmonyOS|Mobile 的跳 `/m/`（302），响应带 `Vary: User-Agent, Cookie`。
+  - `/m/` 与 `/` 使用相同的 no-cache 和页面 CSP。
+  - 企微 `start` 新增 `ui` 参数：`ui=m` 写 HttpOnly Cookie `wecom_login_ui`（路径 /api/v1/auth/wecom，10 分钟），回调成功后跳 `/m/#/login?wecom_ticket=…`；不带时清除该 Cookie。回调结束和失败页都会清除它。
+- 前端：
+  - 新入口 frontend/m/index.html，源码在 frontend/src/mobile/（App、router、styles 和 views、components）。
+  - 页面：登录（账号密码、企微内自动登录、扫码）、首页、工单列表（按身份分页签）、工单详情（全部动作）、提报表单（下拉、指定工程师、附件）、消息、我的、服务目录、工单搜索（按关键字查可见工单）、知识中心（仅入口）。
+  - 详情动作：管理者分派、改派，工程师开始处理（即接单）、回复、转交、提交解决方案；提单人补充、确认可关闭、驳回、撤销或申请撤销、评价、再次报障；处理人审批撤销。“暂挂”只有入口。
+  - 移动端路由兼容网页端地址：`/workspace/tickets/:id` 转到详情，`/catalog/it-service` 转到提报，从通知或 `/` 跳转过来都能落到对应页面。
+  - 共用 api.js、session.js 和 labels。session.js 的 `soon` 改为由各端注入提示方式（`setNotice`），新增 `chooseUi`、`clearUiChoice`。
+  - 网页端 HeaderTools 头像菜单新增“切换到手机版”。
+- 构建：
+  - vite 双入口（web、mobile），分包改为 vue、vant、tdesign 三组，移动端只加载 vue 和 vant。
+  - Vant 4.10.2。它自带的图标字体用 data: 地址并以 CDN 兜底，都被页面 CSP 拦截，所以构建时删除其 @font-face，改用本站的 src/mobile/vant-icon.woff2。
+  - 在 D 盘安装依赖需加 `npm install --no-bin-links`，构建用 `node node_modules/vite/bin/vite.js build`。
+  - 旧的 index/vendor 包已删除，换成 web、mobile、vue、vant、tdesign 等新包。
+- 测试：
+  - test_interface 新增 `/m/` 与设备跳转 1 项：手机 UA 跳转、企微桌面端和 web Cookie 留在 `/`、m Cookie 跳转、`/m` 补斜杠、`/m/` 缓存与 CSP、移动端不加载 TDesign 且包含主要接口调用。
+  - test_wecom 新增移动端发起登录后回到 `/m/` 1 项。
+  - 原有页面资源用例改为同时识别入口脚本和预加载分包。
+  - Linux 临时 venv（Python 3.13）改动前 136 项，改动后全量 138 项通过。
+- 浏览器实测（本地，无头 Chrome 375×812）：提单、分派、开始处理、转交弹窗、提交解决方案、确认关闭、评价、网页端与移动端互切均正常，控制台无错误。企微登录回到 `/m/` 只做了模拟测试，没有在真实企微里验证。
+- 2026-12-15 按处理中补采对齐（移动端 M43～M47，网页端 43、45～51）：
+  - 两端转交弹窗：标题“请选择您要转交到的对象”，字段“当前处理人”和“转交说明”，去掉说明文字；工程师走 transfers，管理者走 reassignments。
+  - 两端提交解决方案弹窗：标题“请确认是否要提交解决方案？”，确定按钮为“确定”。不做问题分类。
+  - 手机端处理中操作栏顺序改为 暂挂、转交、提交解决方案（另有原有的“回复”）。网页端去掉“转需求单”入口。
+  - 网页端 ActionDialog 改为老系统样式：标签在左（96px 右对齐）、可按动作设宽度（转交 1200px、解决方案 800px）、底部按钮“确定”在前、描边“取消”在后，下拉可搜索。影响所有动作弹窗。
+  - 网页端描述框下列出附件（类型色块、文件名、大小）；附件清单改为全选和逐项勾选，每项显示大小、“附件”、上传人（提单人）和上传时间，下载按钮下载所选，未选时下载全部。
+  - labels.js 新增 fileKind：按扩展名给出色块字母和颜色（表格绿 X、文档蓝 W、演示橙 P、PDF 红 P、图片紫、压缩包黄，其余灰），两端共用。
+  - 两端动作成功后如果重新加载返回 404（工程师转交后失去可见范围），不再显示“单据不存在”：网页端关闭该单页签回到下一个页签或工作台首页，手机端回到工单列表。
+  - 验证：重新构建；全量 138 项通过（Linux 临时 venv，Python 3.13.5），重建后再跑 test_interface 与 test_wecom 17 项通过。无头 Chrome 在临时库上建 4 张处理中测试单：网页端（1600×900）截图核对处理中详情、附件清单、转交和解决方案弹窗，界面提交解决方案后单据进入待确认，界面转交给占位工程师乙后回到工作台并提示转交成功；手机端（375×812）核对操作栏和两个弹层，界面转交给甲、丙成功并回到列表。控制台无错误，服务日志无错误。
+- 未做：
+  - 采集缺口：提单人视角的评价区未用 IT202612070001 核实；工单列表第 6 个页签漏记；待确认状态的页面没有采集。
+  - 暂挂、转需求单、问题分类没有后端功能。
+  - 真实手机和企业微信内验收。
+
+2026-12-15 发布个人云端测试环境（用户要求“先同步到云端”）：
+- 发布前核对：服务器 17 个 app/*.py 与 a8bfddb 逐文件哈希一致。本次只替换 app/main.py 和整个 app/static（删除旧的 index、vendor 包），同步 README 和三份接口说明；依赖、schema、drop-in 均不变。
+- 发布：停服务后备份到 /opt/it-admin-backend/backups/release-n56-20261215102340（SQLite 在线备份，旧 main.py、static、README、三份接口说明打包），解压发布包后启动。发布包上传前后 sha256 一致，main.py 与本地一致。
+- 发布后检查：服务 active，schema 13，完整性检查 ok、外键检查无问题，工单 10 张不变，启动日志无错误。公网 health 200；桌面访问 / 为 200；iPhone 企微 UA 访问 / 302 到 /m/，带 it_admin_ui=web 时 200；/m 301 到 /m/；企微 start 带 ui=m 时写入 wecom_login_ui Cookie；IP 直连 /m/ 200。在服务器本机经 Nginx 取 13 个资源全部 200 且字节数与文件一致。
+- 从开发环境经公网取较大资源时多次超时或截断，同一时段 SSH 也两次在握手时断开；服务器本机取全部正常，判断为开发环境到服务器的网络问题，员工网络下的加载速度待真机验收确认。
+- 观察：Nginx 原来只压缩 HTML（gzip_types 注释掉、反向代理响应默认不压缩），JS 和 CSS 未压缩传输。
+- 同日经用户同意开启静态资源压缩：备份 /etc/nginx 到 backups/nginx-before-gzip-20261215103608.tgz，新增 /etc/nginx/conf.d/it-admin-gzip.conf（gzip_vary、gzip_proxied any、级别 5、最小 1024 字节，只压缩 text/css、application/javascript、text/javascript、image/svg+xml；接口 JSON 含登录令牌，有意不压缩），未改动原有文件；nginx -t 通过后 reload。服务器本机核对：10 个 JS/CSS 均为 gzip，解压后与文件逐字节一致；woff2 不压缩；Vary: Accept-Encoding，长期缓存头不变；接口 JSON 未压缩；health 200。手机端首屏传输约 560 KB 降到约 190 KB（含图标字体），网页端约 2 MB 降到约 450 KB。恢复方法：删除该文件并 reload。
+
 ## 2026-12-11 企微账号按工号关联 IAM（N55）
 
-本地完成并发布个人云端测试环境，未提交。
+本地完成并发布个人云端测试环境，用户已提交为 a8bfddb。
 
 - schema v13：新增 `wecom_employee_numbers`（企微 userid → 工号，两列均唯一）。
 - `app/wecom_numbers.py`：`employee_number_for` 先查对应表，查不到且 userid 为纯数字时返回 userid 本身；`python -m app.wecom_numbers <xlsx> [--database]` 读取第一张表前两列，跳过表头和第二列不是工号的行，整体替换旧数据，重复时不修改数据库。
 - 企微回调：未关联 IAM 的账号按上述规则得到工号后，用 `lookup(username=…)` 查 IAM；IAM 返回的企微 ID 非空且与登录 userid 不同时不关联。没有工号的全拼账号不查 IAM，仍建企微账号。
 - `IAMClient.lookup`：HTTP 5xx 最多请求 3 次，间隔 0.2s、0.4s，每次重新签名；401/403 等不重试。按企微 ID 查询保留给命令行，不再用于登录。
-- 测试：新增对应表映射与核对、xlsx 导入与整体替换、网关重试 3 项；旧版本迁移用例同步删除新表。Linux 临时 venv（Python 3.13.5）改动前基线 133 项通过，改动后全量 136 项通过。真实导出试导入临时库：1666 条，跳过 3 行表头，dingjian→005809。
+- 测试：新增对应表映射与核对、xlsx 导入与整体替换、网关重试 3 项；旧版本迁移用例同步删除新表。Linux 临时 venv（Python 3.13.5）改动前基线 133 项通过，改动后全量 136 项通过。本地 Windows .venv（Python 3.14.7，a8bfddb）同口径全量 136 项通过；在 DSH 沙箱中运行需放宽临时目录权限（0o700 目录沙箱进程不可写）。真实导出试导入临时库：1666 条，跳过 3 行表头，dingjian→005809。
 - 实测（云端，只读）：dingjian→005809→丁坚、wuzimin→201892→吴自民，企微 ID 核对通过；xurusong→201865 在 IAM 为离职，按在职查询查不到，符合预期；同一请求偶发 502、重试成功。
 - 发布：服务器上 database.py、iam.py、main.py 与 e99bd8b 哈希一致，仅替换这 3 个文件并新增 wecom_numbers.py；停服务后备份到 backups/release-wecom-numbers-20261211191221（数据库在线备份和 3 个旧文件）。启动后 schema 13，完整性和外键检查通过，日志无错误，公网 health 200。对应表在本地读出两列后经 SSH 写入云端库，共 1666 条，xlsx 未上传。
 - 发布后实测：丁坚本人重新企微登录，原企微账号（同一 id）关联 IAM，用户名变为 005809，部门、地点带出，企微 ID 为 dingjian，仍只有提单人身份，没有产生重复账号。

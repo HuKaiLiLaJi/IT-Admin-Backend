@@ -1,6 +1,7 @@
 import html
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -38,6 +39,11 @@ TEST_USERNAMES = tuple(user[0] for user in USERS)
 TRANSIENT_SQLITE_ERRORS = {5, 6, 8, 10, 13, 14}
 WECOM_STATE_COOKIE = "wecom_login_state"
 WECOM_COOKIE_PATH = "/api/v1/auth/wecom"
+# Which page the WeCom round trip returns to: set only when sign-in started from the mobile pages.
+WECOM_UI_COOKIE = "wecom_login_ui"
+# A visitor's explicit choice between the desktop and mobile pages, written by the pages themselves.
+UI_COOKIE = "it_admin_ui"
+MOBILE_AGENT = re.compile(r"iPhone|iPod|Android|HarmonyOS|Mobile", re.IGNORECASE)
 WECOM_STATE_SECONDS = 600
 LOGIN_TICKET_SECONDS = 60
 
@@ -72,7 +78,15 @@ p{{line-height:1.6;color:#4e5969}}a{{color:#0052d9}}</style></head><body><main>
     response = HTMLResponse(body, status_code=status)
     response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
     response.delete_cookie(WECOM_STATE_COOKIE, path=WECOM_COOKIE_PATH)
+    response.delete_cookie(WECOM_UI_COOKIE, path=WECOM_COOKIE_PATH)
     return response
+
+
+def prefers_mobile(request: Request) -> bool:
+    choice = request.cookies.get(UI_COOKIE)
+    if choice in ("web", "m"):
+        return choice == "m"
+    return bool(MOBILE_AGENT.search(request.headers.get("user-agent", "")))
 
 
 def create_app(path: Path | None = None) -> FastAPI:
@@ -108,8 +122,19 @@ def create_app(path: Path | None = None) -> FastAPI:
     application.mount("/static", StaticFiles(directory=static_directory), name="static")
 
     @application.get("/", include_in_schema=False)
-    def local_interface():
+    def local_interface(request: Request):
+        # Phones get the mobile pages; the browser carries the #/... route over the redirect.
+        if prefers_mobile(request):
+            return RedirectResponse("/m/", status_code=302)
         return FileResponse(static_directory / "index.html")
+
+    @application.get("/m", include_in_schema=False)
+    def mobile_interface_slash():
+        return RedirectResponse("/m/", status_code=301)
+
+    @application.get("/m/", include_in_schema=False)
+    def mobile_interface():
+        return FileResponse(static_directory / "m" / "index.html")
 
     @application.middleware("http")
     async def prevent_auth_caching(request: Request, call_next):
@@ -118,12 +143,14 @@ def create_app(path: Path | None = None) -> FastAPI:
         # Built assets carry content hashes in their names, so they never change in place.
         if path.startswith("/static/assets/") and response.status_code == 200:
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        elif path == "/" or path.startswith("/static/"):
+        elif path in ("/", "/m/") or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
+            if path == "/":
+                response.headers["Vary"] = "User-Agent, Cookie"
         else:
             response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if path == "/" or path.startswith("/static/"):
+        if path in ("/", "/m/") or path.startswith("/static/"):
             # The component library positions and sizes elements with inline styles; scripts stay same-origin only.
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -246,7 +273,7 @@ def create_app(path: Path | None = None) -> FastAPI:
         return complete_login(connection, user)
 
     @application.get("/api/v1/auth/wecom/start", include_in_schema=False)
-    def wecom_start(request: Request, mode: str = "auto"):
+    def wecom_start(request: Request, mode: str = "auto", ui: str = ""):
         client = application.state.wecom_client
         if client is None:
             return wecom_page(404, "未启用企业微信登录", "当前服务没有配置企业微信登录。")
@@ -256,6 +283,11 @@ def create_app(path: Path | None = None) -> FastAPI:
         # The state is bound to this browser, so a callback started elsewhere cannot sign it in.
         response.set_cookie(WECOM_STATE_COOKIE, state, max_age=WECOM_STATE_SECONDS, path=WECOM_COOKIE_PATH,
                             httponly=True, samesite="lax", secure=client.cookie_secure)
+        if ui == "m":
+            response.set_cookie(WECOM_UI_COOKIE, "m", max_age=WECOM_STATE_SECONDS, path=WECOM_COOKIE_PATH,
+                                httponly=True, samesite="lax", secure=client.cookie_secure)
+        else:
+            response.delete_cookie(WECOM_UI_COOKIE, path=WECOM_COOKIE_PATH)
         return response
 
     @application.get("/api/v1/auth/wecom/callback", include_in_schema=False)
@@ -302,8 +334,10 @@ def create_app(path: Path | None = None) -> FastAPI:
             connection.execute("INSERT INTO login_tickets (ticket_hash, user_id, expires_at) VALUES (?, ?, ?)",
                                (session_key(ticket), user_id, now + LOGIN_TICKET_SECONDS))
         # The ticket rides in the fragment, which browsers never send to servers or in Referer headers.
-        response = RedirectResponse(f"/#/login?wecom_ticket={ticket}", status_code=303)
+        page = "/m/" if request.cookies.get(WECOM_UI_COOKIE) == "m" else "/"
+        response = RedirectResponse(f"{page}#/login?wecom_ticket={ticket}", status_code=303)
         response.delete_cookie(WECOM_STATE_COOKIE, path=WECOM_COOKIE_PATH)
+        response.delete_cookie(WECOM_UI_COOKIE, path=WECOM_COOKIE_PATH)
         return response
 
     @application.post("/api/v1/auth/wecom/exchange")

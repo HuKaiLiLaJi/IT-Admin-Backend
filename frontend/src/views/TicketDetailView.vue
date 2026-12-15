@@ -39,7 +39,14 @@
             <span v-if="mode === 'workspace'">紧急度：<span class="urgency-box">{{ urgencyNames[ticket.urgency] || "中" }}</span></span>
             <span>提单时间：<time-filled-icon class="meta-clock" /><span class="meta-value">{{ relativeText(ticket.created_at) }}</span></span>
           </div>
-          <div class="desc-box">{{ ticket.description }}</div>
+          <div class="desc-box">
+            <div v-if="ticket.description">{{ ticket.description }}</div>
+            <div v-if="ticket.files.length" class="desc-files">
+              <span v-for="file in ticket.files" :key="file.file_id" class="desc-file" @click="download(file)">
+                <span class="file-badge small" :style="{ background: fileKind(file.file_name).color }">{{ fileKind(file.file_name).letter }}</span>{{ file.file_name }}<span class="file-size">({{ fileSize(file.size) }})</span>
+              </span>
+            </div>
+          </div>
 
           <div v-if="pendingCancellation" class="notice-box warning">
             提单人已申请撤销：{{ pendingCancellation.reason }}（{{ timeText(pendingCancellation.requested_at) }}），等待当前处理人审批。
@@ -174,15 +181,24 @@
 
         <template v-else-if="panel === 'files'">
           <div class="panel-head">附件清单<span class="panel-tools">
-            <span class="square-btn" title="全部下载" @click="downloadAll"><download-icon /></span>
+            <span class="square-btn" :title="pickedFiles.length ? '下载所选' : '全部下载'" @click="downloadPicked"><download-icon /></span>
             <span class="square-btn" @click="soon('附件搜索')"><search-icon /></span>
           </span></div>
-          <div v-for="file in ticket.files" :key="file.file_id" class="attach-row" @click="download(file)">
-            <file-icon class="attach-row-icon" />
-            <div class="attach-row-main"><div class="attach-row-name">{{ file.file_name }}</div><div class="attach-row-meta">{{ fileSize(file.size) }}</div></div>
-            <download-icon />
-          </div>
-          <empty-box v-if="!ticket.files.length" />
+          <template v-if="ticket.files.length">
+            <t-checkbox class="attach-all" :checked="allFilesPicked" :indeterminate="pickedFiles.length > 0 && !allFilesPicked"
+              @change="(checked) => (pickedFiles = checked ? ticket.files.map((file) => file.file_id) : [])">全选</t-checkbox>
+            <t-checkbox-group v-model="pickedFiles" class="attach-list">
+              <div v-for="file in ticket.files" :key="file.file_id" class="attach-row">
+                <t-checkbox :value="file.file_id" />
+                <span class="file-badge" :style="{ background: fileKind(file.file_name).color }">{{ fileKind(file.file_name).letter }}</span>
+                <div class="attach-row-main">
+                  <div class="attach-row-name" @click="download(file)">{{ file.file_name }}</div>
+                  <div class="attach-row-meta">{{ fileSize(file.size) }} 附件 {{ person(ticket.submitter_id) }} {{ timeText(file.created_at, true) }}</div>
+                </div>
+              </div>
+            </t-checkbox-group>
+          </template>
+          <empty-box v-else />
         </template>
 
         <template v-else-if="panel === 'history'">
@@ -248,13 +264,13 @@ import { MessagePlugin } from "tdesign-vue-next";
 import {
   AddCircleIcon, AddIcon, AttachIcon, CaretDownSmallIcon, ChatBubbleSmileIcon, CheckCircleFilledIcon, CheckDoubleIcon, CheckIcon,
   ChevronRightDoubleIcon, DownloadIcon, EllipsisIcon, ErrorTriangleIcon, FileIcon, FilePasteIcon, HistoryIcon, InfoCircleFilledIcon,
-  PlayCircleIcon, RefreshIcon, RollbackIcon, RotationIcon, SaveIcon, SearchIcon, Share1Icon, StarIcon, SwapIcon, TimeFilledIcon,
+  PlayCircleIcon, RefreshIcon, RollbackIcon, SaveIcon, SearchIcon, Share1Icon, StarIcon, SwapIcon, TimeFilledIcon,
   UserAddIcon, UsergroupIcon, AppIcon, CalendarIcon, AlarmIcon,
 } from "tdesign-icons-vue-next";
 import { api, downloadAttachment, ticketPath } from "../api.js";
 import { hasRole, resetIntake, session, soon, tabs } from "../session.js";
 import { loadInbox } from "../messages.js";
-import { avatarColor, clockText, fileSize, relativeText, statusNames, stepIndex, stepNames, timeText, urgencyNames } from "../labels.js";
+import { avatarColor, clockText, fileKind, fileSize, relativeText, statusNames, stepIndex, stepNames, timeText, urgencyNames } from "../labels.js";
 import StatusTag from "../components/StatusTag.vue";
 import ActionDialog from "../components/ActionDialog.vue";
 import EmptyBox from "../components/EmptyBox.vue";
@@ -271,6 +287,8 @@ const sla = ref(null);
 const failed = ref("");
 const candidates = ref([]);
 const dialog = ref(null);
+const pickedFiles = ref([]);
+const allFilesPicked = computed(() => ticket.value.files.length > 0 && pickedFiles.value.length === ticket.value.files.length);
 const busy = ref(false);
 const showSteps = ref(true);
 const showReplies = ref(true);
@@ -383,7 +401,7 @@ function action(key, label, icon, path, fields = [], options = {}) {
   return {
     key, label, icon, danger: options.danger,
     config: {
-      title: options.title || label, fields, message: options.message, confirm: options.confirm || "确定",
+      title: options.title || label, fields, message: options.message, confirm: options.confirm || "确定", width: options.width,
       danger: options.danger, validate: options.validate,
       run: options.run || (async (values) => {
         await send(path, { ...values, ...(options.body?.() || {}) }, options.method);
@@ -394,15 +412,27 @@ function action(key, label, icon, path, fields = [], options = {}) {
 }
 
 async function send(path, values, method = "POST") {
+  let done = false;
   try {
-    return await api(`${ticketPath(id)}/${path}`, { method, body: { expected_version: ticket.value.version, ...values } });
+    const result = await api(`${ticketPath(id)}/${path}`, { method, body: { expected_version: ticket.value.version, ...values } });
+    done = true;
+    return result;
   } catch (error) {
     if (error.status === 409) error.message = "单据已被其他人更新，页面已刷新为最新状态，请确认后重试";
     throw error;
   } finally {
     await load();
     loadInbox();
+    if (done && failed.value) leave();
   }
+}
+
+// After an engineer hands a ticket on it is no longer theirs to see: close its tab instead of showing "not found".
+function leave() {
+  const list = tabs[props.mode === "workspace" ? "workspace" : "portal"];
+  const index = list.findIndex((item) => item.ticket === id);
+  if (index >= 0) list.splice(index, 1);
+  router.push(list[Math.min(Math.max(index, 0), list.length - 1)]?.path || (props.mode === "workspace" ? "/workspace" : "/tickets"));
 }
 
 const reason = (label = "原因") => ({ name: "reason", label, placeholder: "请填写原因" });
@@ -411,16 +441,11 @@ const handlerOptions = (excludeCurrent) => candidates.value
 
 function transfer() {
   const options = handlerOptions(true);
-  const fields = [{ name: "assignee_id", label: "转交给", options }, reason("转交原因")];
-  if (isHandler.value) {
-    // As in the legacy portal, the engineer hands the ticket straight to a colleague.
-    return action("transfer", "转交", Share1Icon, "transfers", fields, {
-      message: "转交后单据回到新建（待接单），由对方开始处理。可转交给任意IT工程师。",
-    });
-  }
-  return action("transfer", "转交", Share1Icon, "reassignments", fields, {
-    message: `当前处理人：${person(ticket.value.assignee_id)}。转交后单据回到新建状态，由新处理人开始处理。`,
-  });
+  // Legacy wording: the person picked becomes the "当前处理人", and the ticket waits for them to start.
+  const fields = [{ name: "assignee_id", label: "当前处理人", options }, { name: "reason", label: "转交说明" }];
+  // As in the legacy portal, the engineer hands the ticket straight to a colleague; a manager reassigns it.
+  return action("transfer", "转交", Share1Icon, isHandler.value ? "transfers" : "reassignments", fields,
+    { title: "请选择您要转交到的对象", width: "1200px" });
 }
 
 const actions = computed(() => {
@@ -440,9 +465,9 @@ const actions = computed(() => {
     if (isHandler.value) list.push({ key: "hold", label: "暂挂", icon: ErrorTriangleIcon, run: () => soon("暂挂") });
     list.push(transfer());
     if (isHandler.value) {
-      list.push({ key: "demand", label: "转需求单", icon: RotationIcon, run: () => soon("转需求单") });
       list.push(action("result", "提交解决方案", CheckDoubleIcon, "results",
-        [{ name: "result", label: "解决方案", placeholder: "说明处理过程和结果，提交后由提单人确认" }], { confirm: "提交" }));
+        [{ name: "result", label: "解决方案", placeholder: "说明处理过程和结果，提交后由提单人确认" }],
+        { title: "请确认是否要提交解决方案？", width: "800px" }));
     }
   }
   if (isHandler.value && pendingCancellation.value) {
@@ -572,9 +597,11 @@ async function download(file) {
   }
 }
 
-async function downloadAll() {
+// Downloads the ticked files, or every file when none is ticked.
+async function downloadPicked() {
   if (!ticket.value.files.length) return MessagePlugin.info("暂无附件");
-  for (const file of ticket.value.files) await download(file);
+  const picked = ticket.value.files.filter((file) => pickedFiles.value.includes(file.file_id));
+  for (const file of picked.length ? picked : ticket.value.files) await download(file);
 }
 
 watch(() => ticket.value?.status, () => {

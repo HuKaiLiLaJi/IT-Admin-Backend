@@ -1,6 +1,6 @@
 # 内部 IT 行政工单业务后端
 
-这是从旧企微机器人试验目录中独立出来的新工作目录，位于 `D:/IT-Admin-Backend`。后端为 Python + FastAPI + SQLite，前端为 Vue 3 + TDesign（源码在 `frontend/`，构建产物在 `app/static/`）。已完成首版人工工单闭环（建单、分派接单、改派、处理记录、结果确认、撤销、评价与统计），以及附件、IAM 人员资料、四档紧急度与 SLA、导出、老系统复刻界面、提单人指定工程师与处理人退回、企业微信网页登录。当前数据库为 schema v11，启动时自动迁移已有数据库。最新状态见 [快速恢复](docs/quick-resume.md)。
+这是从旧企微机器人试验目录中独立出来的新工作目录，位于 `D:/IT-Admin-Backend`。后端为 Python + FastAPI + SQLite，前端网页端为 Vue 3 + TDesign，移动端（`/m/`，手机访问 `/` 时自动跳转）为 Vue 3 + Vant 4，源码都在 `frontend/`，构建产物在 `app/static/`。已完成首版人工工单闭环（建单、分派接单、改派、处理记录、结果确认、撤销、评价与统计），以及附件、IAM 人员资料、四档紧急度与 SLA、导出、老系统复刻界面、提单人指定工程师、工程师转交与管理者分派、企业微信网页登录（按工号关联 IAM）、企业微信消息通知与超期自动关单、移动端页面。当前数据库为 schema v13，启动时自动迁移已有数据库。最新状态见 [快速恢复](docs/quick-resume.md)。
 
 ## 腾讯云个人测试环境
 
@@ -92,7 +92,7 @@ python -m venv .venv
 
 Git 仓库不包含本地虚拟环境、数据库、日志或 `.env` 配置。
 
-页面为 Vue 3 + TDesign 单页应用，源码在 `frontend/`，构建产物已提交到 `app/static/`，仅运行服务不需要 Node.js。修改页面后重新构建：
+页面有两个入口：网页端 `frontend/index.html`（TDesign）和移动端 `frontend/m/index.html`（Vant，源码在 `frontend/src/mobile/`），共用 `frontend/src/` 下的接口与会话模块。构建产物已提交到 `app/static/`，仅运行服务不需要 Node.js。修改页面后重新构建（两个入口一起构建）：
 
 ```powershell
 cd frontend

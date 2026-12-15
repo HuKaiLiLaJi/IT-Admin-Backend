@@ -1,5 +1,4 @@
 import { reactive } from "vue";
-import { MessagePlugin } from "tdesign-vue-next";
 
 // The bearer token survives a reload of this tab (sessionStorage) and ends with the tab or on logout.
 const TOKEN_KEY = "it-admin-token";
@@ -52,4 +51,17 @@ export function clearSession() {
 }
 
 // Entries kept from the legacy platform whose functions this system does not provide yet.
-export const soon = (name) => MessagePlugin.info(`${name}暂未开放`);
+// Each page set (desktop, mobile) shows the notice with its own component library.
+let notice = () => {};
+export const setNotice = (show) => { notice = show; };
+export const soon = (name) => notice(`${name}暂未开放`);
+
+// The server sends "/" to the desktop or mobile pages by device unless the visitor has chosen one (UI_COOKIE in app/main.py).
+export function chooseUi(ui) {
+  document.cookie = `it_admin_ui=${ui}; path=/; max-age=31536000; samesite=lax`;
+}
+
+// Opening the mobile pages directly drops an earlier choice of the desktop pages.
+export function clearUiChoice() {
+  if (/(^|;\s*)it_admin_ui=web/.test(document.cookie)) document.cookie = "it_admin_ui=; path=/; max-age=0; samesite=lax";
+}

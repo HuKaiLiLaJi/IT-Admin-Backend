@@ -22,7 +22,7 @@ import { useRouter } from "vue-router";
 import { MessagePlugin } from "tdesign-vue-next";
 import { Building1FilledIcon, CalendarIcon, HelpCircleIcon, NotificationIcon, Setting1Icon } from "tdesign-icons-vue-next";
 import { api, loadSession } from "../api.js";
-import { clearSession, isStaff, session, soon } from "../session.js";
+import { chooseUi, clearSession, isStaff, session, soon } from "../session.js";
 import { loadInbox, unreadCount } from "../messages.js";
 import { roleNames } from "../labels.js";
 import MessageCenter from "./MessageCenter.vue";
@@ -35,6 +35,7 @@ const accountOptions = computed(() => [
   { content: `${session.user.display_name} · ${session.user.roles.map((role) => roleNames[role] || role).join("、")}`, value: "me", disabled: true },
   ...(staff.value ? [props.area === "portal" ? { content: "进入服务工作台", value: "/workspace" } : { content: "返回服务门户", value: "/home" }] : []),
   ...(session.user.iam_profile?.refresh_available ? [{ content: "更新本人资料", value: "refresh" }] : []),
+  { content: "切换到手机版", value: "mobile" },
   { content: "退出登录", value: "logout" },
 ]);
 
@@ -53,6 +54,10 @@ async function onAccount({ value }) {
       await api("/api/v1/me/profile/refresh", { method: "POST" });
       await loadSession();
       MessagePlugin.success("本人资料已更新");
+    } else if (value === "mobile") {
+      // Same origin and tab, so the sign-in carries over; the mobile pages accept the desktop routes.
+      chooseUi("m");
+      window.location.assign(`/m/${window.location.hash}`);
     } else if (value === "logout") {
       await api("/api/v1/auth/logout", { method: "POST" });
       clearSession();

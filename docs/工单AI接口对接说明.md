@@ -97,7 +97,7 @@ Content-Type: application/json
 | priority | JSON | string或null | 否 | P1、P3或null，省略保存为空 |
 | urgency | JSON | string或null | 否 | MORE_HIGH、HIGH、MEDIUM、LOW，默认中，与旧priority同时提供时须一致 |
 | location | JSON | string或null | 否 | 去首尾空白后最多200字符，省略、null及空白沿用人员地点 |
-| assignee_id | JSON | string或null | 否 | 指定IT工程师的账号ID，有效时工单直接进入待接单；省略或null由分派人员分派。工号接口暂未提供按运维系统查询处理人的接口，通常省略 |
+| assignee_id | JSON | string或null | 否 | 指定IT工程师的账号ID，有效时工单直接进入待接单；省略或null时为待分派，由后台 AI 自动分派，未成功通知该组管理者人工分派（前端接口文档 8.4）。工号接口暂未提供按运维系统查询处理人的接口，通常省略 |
 | file_ids | JSON | string[] | 否 | 上传返回的文件ID，默认空数组，最多5项，每项去首尾空白后1～128字符 |
 
 ```http
