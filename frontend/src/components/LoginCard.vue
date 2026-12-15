@@ -45,11 +45,10 @@ import { api, loadSession } from "../api.js";
 import { clearSession, resetIntake, setToken } from "../session.js";
 import logo from "../assets/login-logo.jpg";
 
-// One card for the desktop ("web") and mobile ("m") pages, as on the legacy platform. `landing` returns the
-// default page after signing in; `notify(kind, text)` shows a message with the page's own component library.
+// One card for the desktop ("web") and mobile ("m") pages, as on the legacy platform.
+// `notify(kind, text)` shows a message with the page's own component library.
 const props = defineProps({
   ui: { type: String, required: true },
-  landing: { type: Function, required: true },
   notify: { type: Function, required: true },
 });
 
@@ -155,7 +154,7 @@ async function finish(result, target) {
   await loadSession();
   if (result.profile_warning) props.notify("warning", result.profile_warning);
   resetIntake();
-  router.replace(typeof target === "string" && target.startsWith("/") ? target : props.landing());
+  router.replace(typeof target === "string" && target.startsWith("/") ? target : "/home");
 }
 
 async function exchangeTicket(ticket) {

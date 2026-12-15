@@ -14,8 +14,6 @@ import TicketDetailView from "./views/TicketDetailView.vue";
 import StatisticsView from "./views/StatisticsView.vue";
 import ExportView from "./views/ExportView.vue";
 
-export const landing = () => (isStaff() ? "/workspace" : "/home");
-
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
@@ -24,7 +22,7 @@ const router = createRouter({
       path: "/",
       component: PortalLayout,
       children: [
-        { path: "", redirect: () => landing() },
+        { path: "", redirect: "/home" },
         { path: "home", component: HomeView, meta: { nav: "home" } },
         { path: "catalog", redirect: "/catalog/common" },
         { path: "catalog/it-service", component: ServiceFormView, meta: { nav: "catalog" } },
@@ -53,12 +51,11 @@ const router = createRouter({
 router.beforeEach((to) => {
   if (to.meta.public) return true;
   if (!session.token || !session.user) {
-    // The root redirect is resolved before sign-in, so it must not pin the landing page.
-    const fromRoot = to.fullPath === "/" || to.redirectedFrom?.path === "/";
+    const fromRoot = ["/", "/home"].includes(to.fullPath);
     return { path: "/login", query: fromRoot ? {} : { redirect: to.fullPath } };
   }
   if (to.matched.some((record) => record.meta.staff) && !isStaff()) return "/home";
-  if (to.meta.role && !hasRole(to.meta.role)) return landing();
+  if (to.meta.role && !hasRole(to.meta.role)) return "/workspace";
   return true;
 });
 

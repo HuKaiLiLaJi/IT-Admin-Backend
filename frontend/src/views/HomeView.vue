@@ -58,6 +58,7 @@ import { useRouter } from "vue-router";
 import { ChevronDownIcon, SearchIcon, ViewListIcon, ViewModuleIcon } from "tdesign-icons-vue-next";
 import ServiceCards, { serviceItems } from "../components/ServiceCards.vue";
 import EmptyBox from "../components/EmptyBox.vue";
+import { isStaff } from "../session.js";
 
 const router = useRouter();
 const keyword = ref("");
@@ -75,7 +76,9 @@ for (let col = 0; col < 7; col += 1) {
     if (col < count) accentDots.push([130 + col * 37.5, 209 + row * 36, (col + row) % 3 === 0 ? "#ff8f78" : "#4d8dff"]);
   }
 }
-const services = computed(() => serviceItems.filter((item) => !serviceWord.value.trim() || `${item.name}${item.desc}`.includes(serviceWord.value.trim())));
+// Not a service to request, so only the main board offers it. Staff start from the tickets waiting on them.
+const ticketCenter = { name: "工单中心", desc: "查看我提交和待我处理的工单", path: isStaff() ? "/tickets?view=todo" : "/tickets" };
+const services = computed(() => [...serviceItems, ticketCenter].filter((item) => !serviceWord.value.trim() || `${item.name}${item.desc}`.includes(serviceWord.value.trim())));
 
 const recommended = computed(() => serviceItems.filter((item) => !recommendWord.value.trim() || `${item.name}${item.desc}`.includes(recommendWord.value.trim())));
 

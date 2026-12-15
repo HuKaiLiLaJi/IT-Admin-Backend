@@ -1,5 +1,5 @@
 <template>
-  <LoginCard ui="m" :landing="() => '/home'" :notify="(kind, text) => (kind === 'error' ? showFailToast : showToast)(text)" />
+  <LoginCard ui="m" :notify="(kind, text) => (kind === 'error' ? showFailToast : showToast)(text)" />
 </template>
 
 <script setup>
