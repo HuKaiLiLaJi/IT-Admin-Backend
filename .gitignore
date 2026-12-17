@@ -12,6 +12,9 @@ data/
 *.log
 *.pem
 *.key
+# Credentials, keys and personal data live here; never commit
+private/
+# The patterns below still guard copies left outside private/
 IAM系统授权信息工单系统.md
 # IAM 管理员提供的授权、内部接口文档与截图，只留本地
 IAM管理员发给我的东西/

@@ -6,11 +6,11 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if (-not $ConfigPath) {
-    $candidates = @((Join-Path $PSScriptRoot "给Claude的回复.txt"), (Join-Path (Split-Path $PSScriptRoot -Parent) "给Claude的回复.txt"))
+    $candidates = @((Join-Path $PSScriptRoot "给Claude的回复.txt"), (Join-Path (Split-Path $PSScriptRoot -Parent) "private\给Claude的回复.txt"))
     $ConfigPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 if (-not $ConfigPath -or -not (Test-Path $ConfigPath)) {
-    Write-Host "找不到凭证文件“给Claude的回复.txt”。请把它放在脚本同目录或上一级目录，或用 -ConfigPath 指定。" -ForegroundColor Red
+    Write-Host "找不到凭证文件“给Claude的回复.txt”。请把它放在脚本同目录或项目的 private 目录，或用 -ConfigPath 指定。" -ForegroundColor Red
     exit 1
 }
 
