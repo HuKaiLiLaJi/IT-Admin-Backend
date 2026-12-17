@@ -76,9 +76,12 @@ for (let col = 0; col < 7; col += 1) {
     if (col < count) accentDots.push([130 + col * 37.5, 209 + row * 36, (col + row) % 3 === 0 ? "#ff8f78" : "#4d8dff"]);
   }
 }
-// Not a service to request, so only the main board offers it. Staff start from the tickets waiting on them.
-const ticketCenter = { name: "工单中心", desc: "查看我提交和待我处理的工单", path: isStaff() ? "/tickets?view=todo" : "/tickets" };
-const services = computed(() => [...serviceItems, ticketCenter].filter((item) => !serviceWord.value.trim() || `${item.name}${item.desc}`.includes(serviceWord.value.trim())));
+// Not services to request, so only the main board offers them.
+const centers = [
+  { name: "工单中心", desc: "查看我提交的工单", path: "/tickets" },
+  ...(isStaff() ? [{ name: "运维中心", desc: "处理我负责的工单", path: "/workspace" }] : []),
+];
+const services = computed(() => [...serviceItems, ...centers].filter((item) => !serviceWord.value.trim() || `${item.name}${item.desc}`.includes(serviceWord.value.trim())));
 
 const recommended = computed(() => serviceItems.filter((item) => !recommendWord.value.trim() || `${item.name}${item.desc}`.includes(recommendWord.value.trim())));
 

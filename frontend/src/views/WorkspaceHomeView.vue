@@ -1,6 +1,6 @@
 <template>
   <div class="ws-home">
-    <ticket-list detail-base="/workspace/tickets" initial-view="todo" />
+    <ticket-list detail-base="/workspace/tickets" scope="handling" initial-view="todo" />
   </div>
 </template>
 

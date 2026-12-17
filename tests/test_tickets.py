@@ -219,6 +219,40 @@ class TicketTests(TicketHTTPTestCase):
             connection.execute("DELETE FROM user_roles WHERE user_id = 'test-supervisor' AND role = 'submitter'")
         self.assertEqual(self.request('/api/v1/tickets?scope=mine', token=token)[0], 403)
 
+    def test_handling_scope_lists_assigned_and_managed_tickets_without_own_submissions(self):
+        employee = self.login()
+        manager = self.login('supervisor')
+        with connect(self.path) as connection, connection:
+            connection.execute("INSERT OR IGNORE INTO user_roles (user_id, role) VALUES ('test-handler', 'submitter')")
+        handler = self.login('handler')
+        own = self.ticket(handler)
+        assigned = self.ticket(employee)
+        waiting = self.ticket(employee)
+        self.assertEqual(self.request(f"/api/v1/tickets/{assigned['id']}/assignments", 'POST', {
+            'expected_version': assigned['version'], 'assignee_id': 'test-handler'}, manager)[0], 200)
+
+        def ids(token, **query):
+            status, result, _ = self.request('/api/v1/tickets?' + urlencode(query, doseq=True), token=token)
+            self.assertEqual(status, 200)
+            self.assertEqual(result['total'], len(result['items']))
+            return {item['id'] for item in result['items']}
+
+        # The engineer's own submission stays in scope=mine; only assigned work is handled.
+        self.assertEqual(ids(handler, scope='visible'), {own['id'], assigned['id']})
+        self.assertEqual(ids(handler, scope='mine'), {own['id']})
+        self.assertEqual(ids(handler, scope='handling'), {assigned['id']})
+        self.assertEqual(ids(manager, scope='handling'), {own['id'], assigned['id'], waiting['id']})
+        self.assertEqual(ids(manager, scope='handling', status='pending_assignment'), {own['id'], waiting['id']})
+        self.assertEqual(ids(employee, scope='handling'), set())
+        own_url = f"/api/v1/tickets/{own['id']}?scope=handling"
+        self.assertEqual(self.request(own_url, token=handler)[0], 404)
+        self.assertEqual(self.request(own_url, token=manager)[0], 200)
+        # A ticket both submitted by and assigned to the engineer belongs to both lists.
+        self.assertEqual(self.request(f"/api/v1/tickets/{own['id']}/assignments", 'POST', {
+            'expected_version': own['version'], 'assignee_id': 'test-handler'}, manager)[0], 200)
+        self.assertEqual(ids(handler, scope='handling'), {own['id'], assigned['id']})
+        self.assertEqual(ids(handler, scope='mine'), {own['id']})
+
     def test_description_and_system_search_preserves_scope_and_totals(self):
         token = self.login()
         other = self.login('submitter_other')

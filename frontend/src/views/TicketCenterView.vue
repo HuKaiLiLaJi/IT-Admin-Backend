@@ -3,7 +3,7 @@
     <page-tabs :list="tabs.portal" :home="{ path: '/tickets', label: '列表', icon: HomeFilledIcon }" />
     <div v-show="!route.params.id" class="ticket-center-body">
       <ticket-list
-        ref="list" detail-base="/tickets" :initial-view="route.query.view === 'todo' ? 'todo' : 'all'"
+        ref="list" detail-base="/tickets" scope="mine"
         :initial-query="typeof route.query.q === 'string' ? route.query.q : ''"
       />
     </div>

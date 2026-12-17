@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/v1")
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
-TicketScope = Literal['visible', 'mine', 'todo']
+TicketScope = Literal['visible', 'mine', 'handling', 'todo']
 TicketStatus = Literal['pending_assignment', 'pending_acceptance', 'in_progress',
                        'awaiting_confirmation', 'closed', 'cancelled']
 Urgency = Literal['MORE_HIGH', 'HIGH', 'MEDIUM', 'LOW']
@@ -162,7 +162,8 @@ def ticket_visibility(user: Principal, scope: TicketScope = 'visible') -> tuple[
         return action_needed(user)
     clauses = ["0"]
     values = []
-    if "submitter" in user.roles:
+    # 'handling' is the staff side of 'visible': assigned to the user, or in a group the user manages.
+    if scope != 'handling' and "submitter" in user.roles:
         clauses.append("t.submitter_id = ?")
         values.append(user.id)
     if "handler" in user.roles:

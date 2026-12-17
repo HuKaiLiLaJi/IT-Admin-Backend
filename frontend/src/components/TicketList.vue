@@ -94,13 +94,15 @@ import {
   UserTimeIcon,
 } from "tdesign-icons-vue-next";
 import { api } from "../api.js";
-import { session, soon } from "../session.js";
+import { hasRole, session, soon } from "../session.js";
 import { statusFilters, timeText, urgencyNames } from "../labels.js";
 import StatusTag from "./StatusTag.vue";
 import EmptyBox from "./EmptyBox.vue";
 
 const props = defineProps({
   detailBase: { type: String, required: true },
+  // mine: tickets the user submitted; handling: tickets assigned to the user or in groups the user manages.
+  scope: { type: String, required: true },
   initialView: { type: String, default: "all" },
   initialQuery: { type: String, default: "" },
 });
@@ -110,7 +112,11 @@ const unresolved = ["pending_assignment", "pending_acceptance", "in_progress"];
 const views = {
   all: { label: "全部", icon: TagIcon, query: {} },
   unresolved: { label: "未解决", icon: HistoryIcon, query: { status: unresolved } },
-  todo: { label: "待我处理", icon: UserTimeIcon, query: { scope: "todo" } },
+  // A submitter acts on results to confirm; the staff side of scope=todo is everything still unresolved.
+  todo: {
+    label: "待我处理", icon: UserTimeIcon,
+    query: props.scope === "mine" ? { status: ["awaiting_confirmation"] } : { scope: "todo", status: unresolved },
+  },
   resolved: { label: "已解决\\已完成", icon: TaskCheckedIcon, query: { status: ["awaiting_confirmation"] } },
   closed: { label: "已关闭\\已取消", icon: UserCheckedIcon, query: { status: ["closed", "cancelled"] } },
   favorites: { label: "收藏", icon: StarIcon, query: null },
@@ -136,6 +142,8 @@ const columns = [
   { colKey: "gear", title: () => h(SettingIcon, { class: "table-setting", onClick: () => soon("列设置") }), width: 31, cell: () => "" },
 ];
 
+// The server refuses scope=mine to accounts that cannot submit tickets; their list is simply empty.
+const available = props.scope !== "mine" || hasRole("submitter");
 const collapsed = ref(false);
 const folded = ref(new Set());
 const filterWord = ref("");
@@ -167,9 +175,8 @@ function toggleGroup(label) {
 // Combine the sidebar view with the column filters. Returns null when nothing can match.
 function buildQuery() {
   const base = views[view.value].query;
-  if (!base || filters.type === "demand") return null;
-  const params = new URLSearchParams();
-  if (base.scope) params.set("scope", base.scope);
+  if (!available || !base || filters.type === "demand") return null;
+  const params = new URLSearchParams({ scope: base.scope || props.scope });
   let statuses = base.status || null;
   if (filters.status != null) {
     const picked = statusFilters[filters.status][1];
@@ -208,12 +215,12 @@ async function load() {
 }
 
 async function loadCounts() {
+  if (!available) return;
   const keys = Object.keys(views).filter((key) => views[key].query && key !== "event");
   try {
     const results = await Promise.all(keys.map((key) => {
-      const params = new URLSearchParams({ limit: "1" });
-      const { scope, status = [] } = views[key].query;
-      if (scope) params.set("scope", scope);
+      const { scope = props.scope, status = [] } = views[key].query;
+      const params = new URLSearchParams({ limit: "1", scope });
       for (const value of status) params.append("status", value);
       return api(`/api/v1/tickets?${params}`);
     }));
